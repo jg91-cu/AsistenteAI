@@ -39,6 +39,15 @@ jobs:
             exit 1
           fi
           printf '%s' "$KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "${GITHUB_WORKSPACE}/my-upload-key.jks"
+          if ! keytool -list -keystore "${GITHUB_WORKSPACE}/my-upload-key.jks" -storepass:env STORE_PASSWORD >/dev/null; then
+            echo "::error::No se pudo abrir my-upload-key.jks. Verifica KEYSTORE_BASE64 y STORE_PASSWORD."
+            exit 1
+          fi
+          if ! keytool -list -keystore "${GITHUB_WORKSPACE}/my-upload-key.jks" -storepass:env STORE_PASSWORD -alias "upload" >/dev/null 2>&1; then
+            echo "::error::El keystore no contiene el alias 'upload'. Alias encontrados:"
+            keytool -list -keystore "${GITHUB_WORKSPACE}/my-upload-key.jks" -storepass:env STORE_PASSWORD | grep -E "PrivateKeyEntry|trustedCertEntry" || true
+            exit 1
+          fi
 
       - name: Make gradlew executable
         run: chmod +x gradlew
@@ -50,14 +59,69 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew assembleRelease --no-daemon
 
-      - name: Copy APK with fixed filename
+      - name: Locate, sign (v1+v2+v3), and verify release APK
+        env:
+          KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          APK_FILE=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
-          if [ -z "$APK_FILE" ]; then
+          ls -la app/build/outputs/apk/release/ || true
+          if [ -f "app/build/outputs/apk/release/app-release.apk" ]; then
+            APK_SRC="app/build/outputs/apk/release/app-release.apk"
+          else
+            APK_SRC=$(find app/build/outputs/apk/release -maxdepth 1 -name "*.apk" ! -name "*-unsigned.apk" | sort | head -n 1)
+          fi
+          if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
+            APK_SRC=$(find app/build/outputs/apk/release -maxdepth 1 -name "*.apk" | sort | head -n 1)
+          fi
+          if [ -z "$APK_SRC" ] || [ ! -f "$APK_SRC" ]; then
             echo "::error::No se encontró ningún APK en app/build/outputs/apk/release/"
             exit 1
           fi
-          cp "$APK_FILE" "${GITHUB_WORKSPACE}/AsistenteAI.apk"
+          echo "APK origen: $APK_SRC"
+
+          SDK_ROOT="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          BUILD_TOOLS_DIR=$(ls -d "${SDK_ROOT}"/build-tools/* 2>/dev/null | sort -V | tail -n 1)
+          APKSIGNER="${BUILD_TOOLS_DIR}/apksigner"
+          ZIPALIGN="${BUILD_TOOLS_DIR}/zipalign"
+          if [ ! -x "$APKSIGNER" ] || [ ! -x "$ZIPALIGN" ]; then
+            echo "::error::No se encontró apksigner/zipalign en ${BUILD_TOOLS_DIR}"
+            exit 1
+          fi
+
+          VERIFY_OUT=$("$APKSIGNER" verify --min-sdk-version 21 --verbose "$APK_SRC" 2>&1 || true)
+          echo "$VERIFY_OUT"
+          if echo "$VERIFY_OUT" | grep -q "Verified using v1 scheme (JAR signing): true" && \
+             echo "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" && \
+             echo "$VERIFY_OUT" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true"; then
+            echo "El APK ya cuenta con firmas válidas v1 + v2 + v3."
+            cp "$APK_SRC" "${GITHUB_WORKSPACE}/AsistenteAI.apk"
+          else
+            echo "Firmando APK con v1 + v2 + v3 para compatibilidad completa (Vivo/Android)..."
+            rm -f "${GITHUB_WORKSPACE}/aligned.apk" "${GITHUB_WORKSPACE}/AsistenteAI.apk"
+            if "$ZIPALIGN" -c -p 4 "$APK_SRC" >/dev/null 2>&1; then
+              SIGN_INPUT="$APK_SRC"
+            else
+              "$ZIPALIGN" -p -f 4 "$APK_SRC" "${GITHUB_WORKSPACE}/aligned.apk"
+              SIGN_INPUT="${GITHUB_WORKSPACE}/aligned.apk"
+            fi
+            "$APKSIGNER" sign \
+              --ks "$KEYSTORE_PATH" \
+              --ks-key-alias "upload" \
+              --ks-pass "env:STORE_PASSWORD" \
+              --key-pass "env:KEY_PASSWORD" \
+              --v1-signing-enabled true \
+              --v2-signing-enabled true \
+              --v3-signing-enabled true \
+              --out "${GITHUB_WORKSPACE}/AsistenteAI.apk" \
+              "$SIGN_INPUT"
+            rm -f "${GITHUB_WORKSPACE}/aligned.apk"
+          fi
+
+          FINAL_VERIFY=$("$APKSIGNER" verify --min-sdk-version 21 --verbose --print-certs "${GITHUB_WORKSPACE}/AsistenteAI.apk" 2>&1)
+          echo "$FINAL_VERIFY"
+          echo "$FINAL_VERIFY" | grep -q "Verified using v1 scheme (JAR signing): true"
+          echo "$FINAL_VERIFY" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
 
       - name: Generate release notes and version.json from sync commits
         run: |
@@ -152,4 +216,4 @@ jobs:
 
       - name: Remove decoded keystore and temp files
         if: always()
-        run: rm -f "${GITHUB_WORKSPACE}/my-upload-key.jks" "${GITHUB_WORKSPACE}/AsistenteAI.apk" "${GITHUB_WORKSPACE}/release_notes.md" "${GITHUB_WORKSPACE}/version.json"
+        run: rm -f "${GITHUB_WORKSPACE}/my-upload-key.jks" "${GITHUB_WORKSPACE}/aligned.apk" "${GITHUB_WORKSPACE}/AsistenteAI.apk" "${GITHUB_WORKSPACE}/release_notes.md" "${GITHUB_WORKSPACE}/version.json"
