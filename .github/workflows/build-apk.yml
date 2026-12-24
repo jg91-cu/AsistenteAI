@@ -59,7 +59,7 @@ jobs:
           fi
           cp "$APK_FILE" "${GITHUB_WORKSPACE}/AsistenteAI.apk"
 
-      - name: Generate release notes from sync commits
+      - name: Generate release notes and version.json from sync commits
         run: |
           git fetch --tags --force || true
           CHANGES=""
@@ -74,12 +74,34 @@ jobs:
             CHANGES=$(git log -n 12 --no-merges --pretty=format:"- %s (\`%h\`)" || true)
           fi
 
+          RUN_NUM="${GITHUB_RUN_NUMBER:-1}"
+          VERSION_CODE=$((RUN_NUM + 1))
+          VERSION_NAME="1.0.${RUN_NUM}"
+          SHORT_SHA="${GITHUB_SHA:0:7}"
           SYNC_DATE=$(date -u +"%Y-%m-%d %H:%M UTC")
+          PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
+          SHORT_NOTES=$(git log -n 4 --no-merges --pretty=format:"- %s" || true)
+
+          python3 - <<'PY' "${VERSION_CODE}" "${VERSION_NAME}" "${SHORT_SHA}" "${PUBLISHED_AT}" "https://github.com/${{ github.repository }}/releases/latest/download/AsistenteAI.apk" "${SHORT_NOTES}" "${GITHUB_WORKSPACE}/version.json"
+          import json, sys
+          data = {
+              "versionCode": int(sys.argv[1]),
+              "versionName": sys.argv[2],
+              "commitSha": sys.argv[3],
+              "publishedAt": sys.argv[4],
+              "downloadUrl": sys.argv[5],
+              "notes": sys.argv[6],
+          }
+          with open(sys.argv[7], "w", encoding="utf-8") as f:
+              json.dump(data, f, ensure_ascii=False, indent=2)
+          PY
+
           {
             echo "## Descarga directa"
             echo ""
             echo "[![Descargar APK](https://img.shields.io/badge/Descargar-AsistenteAI.apk-2E7D32?style=for-the-badge&logo=android&logoColor=white)](https://github.com/${{ github.repository }}/releases/latest/download/AsistenteAI.apk)"
             echo ""
+            echo "- Versión: \`v${VERSION_NAME}\` (versionCode \`${VERSION_CODE}\`)"
             echo "- Archivo: \`AsistenteAI.apk\` (APK firmada)"
             echo "- Fecha de compilación: ${SYNC_DATE}"
             echo "- Commit: \`${{ github.sha }}\`"
@@ -115,7 +137,9 @@ jobs:
           tag_name: latest
           name: "AsistenteAI — Última versión (APK firmada)"
           body_path: ${{ github.workspace }}/release_notes.md
-          files: ${{ github.workspace }}/AsistenteAI.apk
+          files: |
+            ${{ github.workspace }}/AsistenteAI.apk
+            ${{ github.workspace }}/version.json
           make_latest: "true"
 
       - name: Upload signed APK artifact
@@ -128,4 +152,4 @@ jobs:
 
       - name: Remove decoded keystore and temp files
         if: always()
-        run: rm -f "${GITHUB_WORKSPACE}/my-upload-key.jks" "${GITHUB_WORKSPACE}/AsistenteAI.apk" "${GITHUB_WORKSPACE}/release_notes.md"
+        run: rm -f "${GITHUB_WORKSPACE}/my-upload-key.jks" "${GITHUB_WORKSPACE}/AsistenteAI.apk" "${GITHUB_WORKSPACE}/release_notes.md" "${GITHUB_WORKSPACE}/version.json"

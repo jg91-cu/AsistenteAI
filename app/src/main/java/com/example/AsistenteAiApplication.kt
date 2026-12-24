@@ -10,6 +10,7 @@ import com.example.agent.AgentManager
 import com.example.agent.AgentWakeService
 import com.example.data.local.AsistenteAiDatabase
 import com.example.data.prefs.SettingsStore
+import com.example.engine.AppUpdateChecker
 import com.example.engine.BancaRemotaPluginExecutor
 import com.example.engine.CloudApiKeyPoolStore
 import com.example.engine.CloudInferenceService
@@ -68,6 +69,10 @@ class AppContainer(private val app: Application) {
 
     val cloudInferenceService: CloudInferenceService by lazy {
         CloudInferenceService(app, okHttpClient, cloudApiKeyPoolStore)
+    }
+
+    val appUpdateChecker: AppUpdateChecker by lazy {
+        AppUpdateChecker(app, okHttpClient)
     }
 
     val modelDownloadManager: ModelDownloadManager by lazy {

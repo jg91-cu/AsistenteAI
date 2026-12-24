@@ -55,9 +55,11 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AccountBalance
@@ -67,12 +69,15 @@ import androidx.compose.material.icons.rounded.CameraAlt
 import androidx.compose.material.icons.rounded.CellTower
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloseFullscreen
+import androidx.compose.material.icons.rounded.Cloud
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Description
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.FileUpload
 import androidx.compose.material.icons.rounded.FlashlightOff
 import androidx.compose.material.icons.rounded.FlashlightOn
 import androidx.compose.material.icons.rounded.Image
@@ -178,11 +183,14 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.sin
 
+import com.example.ui.models.ModelsTab
+
 @OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun ChatScreen(
     viewModel: ChatViewModel,
     onNavigateToModels: () -> Unit,
+    onNavigateToModelsTab: (ModelsTab) -> Unit = { onNavigateToModels() },
     onNavigateToSettings: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -512,30 +520,12 @@ fun ChatScreen(
 
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                     if (uiState.messages.isEmpty()) {
-                        if (!uiState.agentEnabled && !uiState.hasConfiguredModels && uiState.hasResolvedInitialSession) {
-                            Column(
-                                modifier = Modifier
-                                    .fillMaxSize()
-                                    .padding(24.dp),
-                                verticalArrangement = Arrangement.Center,
-                                horizontalAlignment = Alignment.CenterHorizontally
-                            ) {
-                                Text(
-                                    text = strings.assistantNeedsModelsMessage,
-                                    style = MaterialTheme.typography.bodyMedium,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    textAlign = TextAlign.Center
-                                )
-                                Spacer(modifier = Modifier.height(14.dp))
-                                FilledTonalButton(
-                                    onClick = onNavigateToModels,
-                                    modifier = Modifier
-                                        .heightIn(min = 48.dp)
-                                        .testTag("empty_open_models_button")
-                                ) {
-                                    Text(strings.goToModelsBtn)
-                                }
-                            }
+                        if (!uiState.hasConfiguredModels && uiState.hasResolvedInitialSession) {
+                            FirstRunModelGuideCard(
+                                onDownloadLocal = { onNavigateToModelsTab(ModelsTab.CATALOG) },
+                                onImportModel = { onNavigateToModelsTab(ModelsTab.MY_MODELS) },
+                                onConfigureCloud = { onNavigateToModelsTab(ModelsTab.CLOUD_APIS) }
+                            )
                         }
                     } else {
                         LazyColumn(
@@ -2217,10 +2207,177 @@ private fun AgentVoiceOrbPanel(
     }
 }
 
+@Composable
+private fun FirstRunModelGuideCard(
+    onDownloadLocal: () -> Unit,
+    onImportModel: () -> Unit,
+    onConfigureCloud: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxSize()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp, vertical = 20.dp),
+        verticalArrangement = Arrangement.Center,
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Surface(
+            shape = RoundedCornerShape(22.dp),
+            color = MaterialTheme.colorScheme.surfaceContainerLow,
+            tonalElevation = 1.dp,
+            modifier = Modifier
+                .fillMaxWidth()
+                .widthIn(max = 460.dp)
+                .border(
+                    width = 1.dp,
+                    color = MaterialTheme.colorScheme.outlineVariant,
+                    shape = RoundedCornerShape(22.dp)
+                )
+                .testTag("first_run_model_guide_card")
+        ) {
+            Column(
+                modifier = Modifier.padding(18.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text(
+                        text = "Configura tu primer modelo",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Aún no tienes modelos listos. Elige una opción para empezar:",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+
+                GuideStepRow(
+                    step = "1",
+                    icon = Icons.Rounded.Download,
+                    title = "Descargar modelo local",
+                    subtitle = "Abre el Catálogo y baja un modelo compatible para usarlo sin internet.",
+                    testTag = "guide_step_download_model",
+                    onClick = onDownloadLocal
+                )
+
+                GuideStepRow(
+                    step = "2",
+                    icon = Icons.Rounded.FileUpload,
+                    title = "Importar modelo propio",
+                    subtitle = "Carga un archivo .gguf que ya tengas guardado en tu teléfono.",
+                    testTag = "guide_step_import_model",
+                    onClick = onImportModel
+                )
+
+                GuideStepRow(
+                    step = "3",
+                    icon = Icons.Rounded.Cloud,
+                    title = "Usar modelo en la nube",
+                    subtitle = "Agrega tu API key de Gemini, OpenAI, Claude, DeepSeek u otro.",
+                    testTag = "guide_step_cloud_api",
+                    onClick = onConfigureCloud
+                )
+
+                Text(
+                    text = "Puedes combinar modelos locales y en la nube cuando quieras.",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    textAlign = TextAlign.Center,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 2.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GuideStepRow(
+    step: String,
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String,
+    testTag: String,
+    onClick: () -> Unit
+) {
+    Surface(
+        onClick = onClick,
+        shape = RoundedCornerShape(14.dp),
+        color = MaterialTheme.colorScheme.surface,
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 56.dp)
+            .border(
+                width = 1.dp,
+                color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                shape = RoundedCornerShape(14.dp)
+            )
+            .testTag(testTag)
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            Surface(
+                shape = CircleShape,
+                color = MaterialTheme.colorScheme.primaryContainer,
+                modifier = Modifier.size(34.dp)
+            ) {
+                Box(contentAlignment = Alignment.Center) {
+                    Text(
+                        text = step,
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.onPrimaryContainer
+                    )
+                }
+            }
+            Column(
+                modifier = Modifier.weight(1f),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = icon,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp),
+                        tint = MaterialTheme.colorScheme.primary
+                    )
+                    Text(
+                        text = title,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+            Icon(
+                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
+
 private fun formatMediaBytes(bytes: Long): String = when {
     bytes <= 0L -> ""
     bytes >= 1024L * 1024L -> String.format(java.util.Locale.US, "%.1f MB", bytes / (1024f * 1024f))
     bytes >= 1024L -> String.format(java.util.Locale.US, "%.0f KB", bytes / 1024f)
     else -> "$bytes B"
 }
+
 

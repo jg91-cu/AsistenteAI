@@ -17,8 +17,14 @@ android {
     applicationId = "com.aistudio.applet.etsvbn"
     minSdk = 26
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    val githubRunNumber = System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull()?.coerceAtLeast(1)
+    val computedVersionCode = if (githubRunNumber != null) githubRunNumber + 1 else 1
+    val computedVersionName = if (githubRunNumber != null) "1.0.$githubRunNumber" else "1.0"
+    val computedCommitSha = System.getenv("GITHUB_SHA")?.take(7)?.takeIf { it.isNotBlank() } ?: "dev"
+    versionCode = computedVersionCode
+    versionName = computedVersionName
+    buildConfigField("int", "APP_BUILD_NUMBER", "$computedVersionCode")
+    buildConfigField("String", "APP_COMMIT_SHA", "\"$computedCommitSha\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

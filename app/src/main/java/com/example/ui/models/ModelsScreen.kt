@@ -143,6 +143,7 @@ import com.example.ui.theme.TierRecommendedLightContainer
 @Composable
 fun ModelsScreen(
     viewModel: ModelsViewModel,
+    initialTab: ModelsTab? = null,
     onBack: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -157,6 +158,12 @@ fun ModelsScreen(
     var showAddCustomProvider by remember { mutableStateOf(false) }
     var showCustomInstructions by remember { mutableStateOf(false) }
     var showPluginsDialog by remember { mutableStateOf(false) }
+
+    LaunchedEffect(initialTab) {
+        if (initialTab != null) {
+            viewModel.selectTab(initialTab)
+        }
+    }
 
     LaunchedEffect(uiState.snackbarMessage) {
         uiState.snackbarMessage?.let { msg ->

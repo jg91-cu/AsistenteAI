@@ -23,13 +23,16 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.ArrowDropDown
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Check
@@ -44,10 +47,13 @@ import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Layers
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Mic
+import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.SystemUpdate
 import androidx.compose.material.icons.rounded.Translate
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.WifiOff
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -79,6 +85,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -95,8 +102,10 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LifecycleEventEffect
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.example.BuildConfig
 import com.example.data.prefs.AgentVoiceGender
 import com.example.data.prefs.SpeechRecognitionMode
+import com.example.engine.AppUpdateState
 import com.example.ui.components.UserMemoryDialog
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.ThemeMode
@@ -110,6 +119,7 @@ import kotlin.math.roundToInt
 @Composable
 fun SettingsScreen(
     viewModel: SettingsViewModel,
+    onOpenParametersOptimization: () -> Unit = {},
     onBack: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -121,18 +131,28 @@ fun SettingsScreen(
     val strings = LocalAppStrings.current
     val systemLangCode = remember { Locale.getDefault().language.lowercase() }
 
-    var systemPromptDraft by remember(settings.defaultSystemPrompt) {
-        mutableStateOf(settings.defaultSystemPrompt)
-    }
     var agentNameDraft by remember(settings.agentName) {
         mutableStateOf(settings.agentName)
     }
     var languageDropdownExpanded by remember { mutableStateOf(false) }
     var showClearConfirm by remember { mutableStateOf(false) }
-    var showUserMemoryDialog by remember { mutableStateOf(false) }
     var showOverlayPermissionDialog by remember { mutableStateOf(false) }
     var showIncompatibleConfirmDialog by remember { mutableStateOf(false) }
     var canDrawOverlays by remember { mutableStateOf(Settings.canDrawOverlays(context)) }
+    val listState = rememberLazyListState()
+    var hasTriggeredUpdateCheckThisVisit by remember { mutableStateOf(false) }
+    val isAboutVisible by remember {
+        derivedStateOf {
+            listState.layoutInfo.visibleItemsInfo.any { it.key == "about_section" }
+        }
+    }
+
+    LaunchedEffect(isAboutVisible) {
+        if (isAboutVisible && !hasTriggeredUpdateCheckThisVisit) {
+            hasTriggeredUpdateCheckThisVisit = true
+            viewModel.checkForAppUpdate()
+        }
+    }
 
     LifecycleEventEffect(Lifecycle.Event.ON_RESUME) {
         canDrawOverlays = Settings.canDrawOverlays(context)
@@ -189,6 +209,7 @@ fun SettingsScreen(
         }
     ) { innerPadding ->
         LazyColumn(
+            state = listState,
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
@@ -196,50 +217,57 @@ fun SettingsScreen(
             contentPadding = PaddingValues(vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // 1. Device Compatibility Advisor
-            uiState.deviceProfile?.let { dev ->
-                item {
-                    Card(
-                        shape = RoundedCornerShape(20.dp),
-                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer),
+            // 1. Parámetros y Optimización entry button
+            item(key = "parameters_optimization_entry") {
+                Surface(
+                    onClick = onOpenParametersOptimization,
+                    shape = RoundedCornerShape(20.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .border(
+                            1.dp,
+                            MaterialTheme.colorScheme.primary.copy(alpha = 0.35f),
+                            RoundedCornerShape(20.dp)
+                        )
+                        .testTag("open_parameters_optimization_button")
+                ) {
+                    Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .border(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.45f), RoundedCornerShape(20.dp))
+                            .padding(horizontal = 16.dp, vertical = 14.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
                     ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = MaterialTheme.colorScheme.primaryContainer,
+                            modifier = Modifier.size(40.dp)
                         ) {
-                            Row(
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(10.dp)
-                            ) {
-                                Icon(Icons.Rounded.Memory, contentDescription = "Device Advisor", tint = MaterialTheme.colorScheme.secondary)
-                                Column {
-                                    Text(strings.deviceAdvisorTitle, style = MaterialTheme.typography.titleMedium)
-                                    Text("${dev.deviceName} • ${dev.socName} (${dev.primaryAbi})", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                                }
-                            }
-                            val usedRamRatio = ((dev.totalRamGb - dev.availableRamGb) / dev.totalRamGb.coerceAtLeast(1f)).coerceIn(0f, 1f)
-                            LinearProgressIndicator(progress = { usedRamRatio }, modifier = Modifier.fillMaxWidth())
-                            Text(
-                                text = "RAM: ${String.format("%.1f", dev.availableRamGb)} GB free / ${String.format("%.1f", dev.totalRamGb)} GB total • ${dev.cpuCores} CPU cores • ${if (dev.supportsVulkan) "Vulkan GPU Supported" else "CPU NEON"}",
-                                style = MaterialTheme.typography.bodySmall
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onPrimaryContainer,
+                                modifier = Modifier.padding(10.dp)
                             )
-                            Text(
-                                text = "Recommended: ${dev.recommendedQuantization} up to ${dev.recommendedMaxParamsB}B • Context ${dev.recommendedContextSize}",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.secondary
-                            )
-                            Button(
-                                onClick = viewModel::applyAdvisorOptimalSettings,
-                                modifier = Modifier.testTag("apply_optimal_hardware_button")
-                            ) {
-                                Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.size(8.dp))
-                                Text(strings.applyOptimalBtn)
-                            }
                         }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Parámetros y Optimización",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Compatibilidad del dispositivo, chat, generación y rendimiento",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
                     }
                 }
             }
@@ -694,141 +722,6 @@ fun SettingsScreen(
                 }
             }
 
-            // 3. Chat & Generation
-            item {
-                SettingsSectionCard(title = strings.chatGenerationTitle, icon = Icons.Rounded.Tune) {
-                    OutlinedTextField(
-                        value = systemPromptDraft,
-                        onValueChange = { systemPromptDraft = it },
-                        label = { Text("Default System Prompt") },
-                        minLines = 2,
-                        maxLines = 4,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (systemPromptDraft != settings.defaultSystemPrompt) {
-                        TextButton(
-                            onClick = { viewModel.updateSettings { it.copy(defaultSystemPrompt = systemPromptDraft) } },
-                            modifier = Modifier.align(Alignment.End)
-                        ) {
-                            Text("Save System Prompt")
-                        }
-                    }
-
-                    FilledTonalButton(
-                        onClick = { showUserMemoryDialog = true },
-                        shape = RoundedCornerShape(14.dp),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("settings_user_memory_button")
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.AutoFixHigh,
-                            contentDescription = strings.userMemoryBtn,
-                            modifier = Modifier.size(18.dp)
-                        )
-                        Spacer(modifier = Modifier.size(8.dp))
-                        Text(
-                            text = strings.userMemoryBtn,
-                            modifier = Modifier.weight(1f)
-                        )
-                        val totalMem =
-                            (if (settings.userMemoryEnabled) settings.userPreferences.size else 0) +
-                                (if (settings.customInstructionsEnabled) settings.customInstructions.size else 0)
-                        val memActive = settings.userMemoryEnabled || settings.customInstructionsEnabled
-                        Surface(
-                            shape = RoundedCornerShape(50),
-                            color = if (memActive && totalMem > 0) {
-                                MaterialTheme.colorScheme.primary
-                            } else {
-                                MaterialTheme.colorScheme.surfaceContainerHighest
-                            }
-                        ) {
-                            Text(
-                                text = if (!memActive) "OFF" else "$totalMem",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = if (memActive && totalMem > 0) {
-                                    MaterialTheme.colorScheme.onPrimary
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant
-                                },
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
-                            )
-                        }
-                    }
-
-                    SliderRow(
-                        label = "Temperature",
-                        valueText = String.format("%.2f", settings.temperature),
-                        value = settings.temperature,
-                        range = 0f..1.5f,
-                        onChange = { v -> viewModel.updateSettings { it.copy(temperature = v) } }
-                    )
-                    SliderRow(
-                        label = "Top-P",
-                        valueText = String.format("%.2f", settings.topP),
-                        value = settings.topP,
-                        range = 0.1f..1.0f,
-                        onChange = { v -> viewModel.updateSettings { it.copy(topP = v) } }
-                    )
-                    SliderRow(
-                        label = "Max Tokens",
-                        valueText = "${settings.maxTokens}",
-                        value = settings.maxTokens.toFloat(),
-                        range = 128f..4096f,
-                        onChange = { v -> viewModel.updateSettings { it.copy(maxTokens = (v / 64f).roundToInt() * 64) } }
-                    )
-                    SliderRow(
-                        label = "Repeat Penalty",
-                        valueText = String.format("%.2f", settings.repeatPenalty),
-                        value = settings.repeatPenalty,
-                        range = 1.0f..1.5f,
-                        onChange = { v -> viewModel.updateSettings { it.copy(repeatPenalty = v) } }
-                    )
-
-                    Text("Context Window (n_ctx)", style = MaterialTheme.typography.labelMedium)
-                    Row(
-                        modifier = Modifier.horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        listOf(1024, 2048, 4096, 8192).forEach { ctx ->
-                            FilterChip(
-                                selected = settings.contextSize == ctx,
-                                onClick = { viewModel.updateSettings { it.copy(contextSize = ctx) } },
-                                label = { Text("$ctx") }
-                            )
-                        }
-                    }
-
-                    SwitchRow(
-                        title = "Stream Token Responses",
-                        subtitle = "Render tokens live as they are generated",
-                        checked = settings.streamResponses,
-                        onCheckedChange = { v -> viewModel.updateSettings { it.copy(streamResponses = v) } }
-                    )
-                }
-            }
-
-            // 4. Performance & Hardware
-            item {
-                val maxCores = (uiState.deviceProfile?.cpuCores ?: 8).toFloat().coerceAtLeast(4f)
-                SettingsSectionCard(title = strings.performanceHardwareTitle, icon = Icons.Rounded.Speed) {
-                    SliderRow(
-                        label = "CPU Inference Threads",
-                        valueText = "${settings.threadCount}",
-                        value = settings.threadCount.toFloat(),
-                        range = 1f..maxCores,
-                        onChange = { v -> viewModel.updateSettings { it.copy(threadCount = v.roundToInt()) } }
-                    )
-                    SliderRow(
-                        label = "GPU / Vulkan Offload Layers",
-                        valueText = "${settings.gpuOffloadLayers}",
-                        value = settings.gpuOffloadLayers.toFloat(),
-                        range = 0f..32f,
-                        onChange = { v -> viewModel.updateSettings { it.copy(gpuOffloadLayers = v.roundToInt()) } }
-                    )
-                }
-            }
-
             // 5. Privacy & Storage
             item {
                 SettingsSectionCard(title = strings.privacyStorageTitle, icon = Icons.Rounded.Security) {
@@ -883,10 +776,10 @@ fun SettingsScreen(
             }
 
             // 6. About
-            item {
+            item(key = "about_section") {
                 SettingsSectionCard(title = strings.aboutTitle, icon = Icons.Rounded.Info) {
                     Text(
-                        text = "AsistenteAI Android v1.0 • Hybrid On-Device & Cloud Client",
+                        text = "AsistenteAI Android v${BuildConfig.VERSION_NAME} • Hybrid On-Device & Cloud Client",
                         style = MaterialTheme.typography.titleSmall
                     )
                     Text(
@@ -894,6 +787,197 @@ fun SettingsScreen(
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+                    when (val updateState = uiState.appUpdateState) {
+                        is AppUpdateState.Idle -> {
+                            Text(
+                                text = "Desplázate hasta aquí para buscar actualizaciones automáticamente.",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        is AppUpdateState.Checking -> {
+                            OutlinedButton(
+                                onClick = {},
+                                enabled = false,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 48.dp)
+                                    .testTag("checking_update_button")
+                            ) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(16.dp),
+                                    strokeWidth = 2.dp
+                                )
+                                Spacer(modifier = Modifier.size(8.dp))
+                                Text("Buscando actualización...")
+                            }
+                        }
+                        is AppUpdateState.UpdateAvailable -> {
+                            Surface(
+                                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("update_available_card")
+                            ) {
+                                Column(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.SystemUpdate,
+                                            contentDescription = null,
+                                            tint = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.size(20.dp)
+                                        )
+                                        Text(
+                                            text = "Nueva actualización disponible: v${updateState.remote.versionName}",
+                                            style = MaterialTheme.typography.titleSmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                    if (updateState.remote.notes.isNotBlank()) {
+                                        Text(
+                                            text = updateState.remote.notes,
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = MaterialTheme.colorScheme.onPrimaryContainer
+                                        )
+                                    }
+                                    Button(
+                                        onClick = {
+                                            runCatching {
+                                                val intent = Intent(
+                                                    Intent.ACTION_VIEW,
+                                                    Uri.parse(updateState.remote.downloadUrl)
+                                                ).apply {
+                                                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                                }
+                                                context.startActivity(intent)
+                                            }
+                                        },
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("download_update_button")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Download,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.size(6.dp))
+                                        Text("Descargar")
+                                    }
+                                }
+                            }
+                        }
+                        is AppUpdateState.UpToDate -> {
+                            Surface(
+                                color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.5f),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("update_up_to_date_card")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(12.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.CheckCircle,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.secondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "Ya tienes la última versión (v${updateState.currentVersionName}).",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer
+                                    )
+                                }
+                            }
+                        }
+                        is AppUpdateState.Offline -> {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .testTag("update_offline_card")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.WifiOff,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "No se pudo comprobar por falta de conexión.",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = { viewModel.checkForAppUpdate() },
+                                        modifier = Modifier.size(48.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Refresh,
+                                            contentDescription = "Reintentar búsqueda de actualización",
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        is AppUpdateState.Error -> {
+                            Surface(
+                                color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.5f),
+                                shape = RoundedCornerShape(12.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(start = 12.dp, end = 4.dp, top = 6.dp, bottom = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Info,
+                                        contentDescription = null,
+                                        tint = MaterialTheme.colorScheme.error,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Text(
+                                        text = "No se pudo comprobar la actualización: ${updateState.message}",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onErrorContainer,
+                                        modifier = Modifier.weight(1f)
+                                    )
+                                    IconButton(
+                                        onClick = { viewModel.checkForAppUpdate() },
+                                        modifier = Modifier.size(48.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Refresh,
+                                            contentDescription = "Reintentar búsqueda de actualización",
+                                            tint = MaterialTheme.colorScheme.error
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -992,30 +1076,10 @@ fun SettingsScreen(
             }
         )
     }
-
-    if (showUserMemoryDialog) {
-        UserMemoryDialog(
-            userMemoryEnabled = settings.userMemoryEnabled,
-            userPreferences = settings.userPreferences,
-            onToggleUserMemory = viewModel::toggleUserMemory,
-            onAddPreference = viewModel::addUserPreference,
-            onUpdatePreference = viewModel::updateUserPreference,
-            onRemovePreference = viewModel::removeUserPreference,
-            onClearPreferences = viewModel::clearUserPreferences,
-            instructionsEnabled = settings.customInstructionsEnabled,
-            instructions = settings.customInstructions,
-            onToggleInstructions = viewModel::toggleCustomInstructions,
-            onAddInstruction = viewModel::addCustomInstruction,
-            onUpdateInstruction = viewModel::updateCustomInstruction,
-            onRemoveInstruction = viewModel::removeCustomInstruction,
-            onClearInstructions = viewModel::clearCustomInstructions,
-            onDismiss = { showUserMemoryDialog = false }
-        )
-    }
 }
 
 @Composable
-private fun SettingsSectionCard(
+internal fun SettingsSectionCard(
     title: String,
     icon: androidx.compose.ui.graphics.vector.ImageVector,
     content: @Composable androidx.compose.foundation.layout.ColumnScope.() -> Unit
@@ -1044,7 +1108,7 @@ private fun SettingsSectionCard(
 }
 
 @Composable
-private fun SwitchRow(
+internal fun SwitchRow(
     title: String,
     subtitle: String,
     checked: Boolean,
@@ -1069,7 +1133,7 @@ private fun SwitchRow(
 }
 
 @Composable
-private fun SliderRow(
+internal fun SliderRow(
     label: String,
     valueText: String,
     value: Float,

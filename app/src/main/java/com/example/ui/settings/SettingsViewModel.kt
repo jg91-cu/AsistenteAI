@@ -5,6 +5,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.example.AppContainer
+import com.example.BuildConfig
 import com.example.agent.AgentWakeService
 import com.example.data.local.LocalModelEntity
 import com.example.data.local.ModelCapability
@@ -12,6 +13,7 @@ import com.example.data.local.SupportedLanguageEntity
 import com.example.data.prefs.AgentVoiceGender
 import com.example.data.prefs.AppSettings
 import com.example.data.prefs.SpeechRecognitionMode
+import com.example.engine.AppUpdateState
 import com.example.engine.CustomInstructionsHelper
 import com.example.engine.DeviceAdvisor
 import com.example.engine.DeviceHardwareProfile
@@ -43,6 +45,7 @@ data class SettingsUiState(
     val isOfflineSttLoaded: Boolean = false,
     val isLoadingOfflineStt: Boolean = false,
     val showDownloadOfflineSttPrompt: Boolean = false,
+    val appUpdateState: AppUpdateState = AppUpdateState.Idle,
     val snackbarMessage: String? = null
 )
 
@@ -477,6 +480,19 @@ class SettingsViewModel(
                 }
             })
         }.toString()
+    }
+
+    fun checkForAppUpdate() {
+        if (_extra.value.appUpdateState is AppUpdateState.Checking) return
+        viewModelScope.launch {
+            _extra.update { it.copy(appUpdateState = AppUpdateState.Checking) }
+            val result = container.appUpdateChecker.checkForUpdate(
+                currentVersionCode = BuildConfig.APP_BUILD_NUMBER,
+                currentVersionName = BuildConfig.VERSION_NAME,
+                currentCommitSha = BuildConfig.APP_COMMIT_SHA
+            )
+            _extra.update { it.copy(appUpdateState = result) }
+        }
     }
 
     fun clearMessage() {

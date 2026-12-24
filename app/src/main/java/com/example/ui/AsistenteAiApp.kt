@@ -26,13 +26,18 @@ import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.i18n.stringsForLanguage
 import com.example.ui.models.ModelsScreen
 import com.example.ui.models.ModelsViewModel
+import com.example.ui.settings.ParametersOptimizationScreen
 import com.example.ui.settings.SettingsScreen
 import com.example.ui.settings.SettingsViewModel
 import kotlinx.serialization.Serializable
 
+import com.example.ui.models.ModelsTab
+import androidx.navigation.toRoute
+
 @Serializable object ChatRoute
-@Serializable object ModelsRoute
+@Serializable data class ModelsRoute(val initialTab: String? = null)
 @Serializable object SettingsRoute
+@Serializable object ParametersOptimizationRoute
 
 @Composable
 fun AsistenteAiApp(container: AppContainer) {
@@ -78,16 +83,22 @@ fun AsistenteAiApp(container: AppContainer) {
                     composable<ChatRoute> {
                         ChatScreen(
                             viewModel = chatViewModel,
-                            onNavigateToModels = { navigateTo(ModelsRoute) },
+                            onNavigateToModels = { navigateTo(ModelsRoute()) },
+                            onNavigateToModelsTab = { tab -> navigateTo(ModelsRoute(tab.name)) },
                             onNavigateToSettings = { navigateTo(SettingsRoute) }
                         )
                     }
-                    composable<ModelsRoute> {
+                    composable<ModelsRoute> { backStackEntry ->
+                        val route = backStackEntry.toRoute<ModelsRoute>()
+                        val initialTab = route.initialTab?.let { name ->
+                            runCatching { ModelsTab.valueOf(name) }.getOrNull()
+                        }
                         val modelsViewModel: ModelsViewModel = viewModel(
                             factory = ModelsViewModel.Factory(context, container)
                         )
                         ModelsScreen(
                             viewModel = modelsViewModel,
+                            initialTab = initialTab,
                             onBack = { navController.popBackStack() }
                         )
                     }
@@ -96,6 +107,20 @@ fun AsistenteAiApp(container: AppContainer) {
                             factory = SettingsViewModel.Factory(context, container)
                         )
                         SettingsScreen(
+                            viewModel = settingsViewModel,
+                            onOpenParametersOptimization = { navigateTo(ParametersOptimizationRoute) },
+                            onBack = { navController.popBackStack() }
+                        )
+                    }
+                    composable<ParametersOptimizationRoute> { backStackEntry ->
+                        val settingsEntry = remember(backStackEntry) {
+                            navController.getBackStackEntry<SettingsRoute>()
+                        }
+                        val settingsViewModel: SettingsViewModel = viewModel(
+                            viewModelStoreOwner = settingsEntry,
+                            factory = SettingsViewModel.Factory(context, container)
+                        )
+                        ParametersOptimizationScreen(
                             viewModel = settingsViewModel,
                             onBack = { navController.popBackStack() }
                         )
