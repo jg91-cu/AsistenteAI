@@ -69,7 +69,7 @@ class AppContainer(private val app: Application) {
     }
 
     val cloudInferenceService: CloudInferenceService by lazy {
-        CloudInferenceService(app, okHttpClient, cloudApiKeyPoolStore)
+        CloudInferenceService(app, okHttpClient, cloudApiKeyPoolStore, settingsStore)
     }
 
     val appUpdateChecker: AppUpdateChecker by lazy {

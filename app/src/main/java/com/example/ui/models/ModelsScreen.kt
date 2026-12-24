@@ -52,6 +52,7 @@ import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material.icons.rounded.Verified
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
+import com.example.engine.CloudProxyHelper
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -595,6 +596,10 @@ fun ModelsScreen(
                     }
 
                     ModelsTab.CLOUD_APIS -> {
+                        item(key = "cloud_proxy_card") {
+                            val isProxyConfigured = remember { CloudProxyHelper.isConfigured() }
+                            CloudProxyCard(isConfigured = isProxyConfigured)
+                        }
                         items(uiState.cloudProviders, key = { it.id }) { provider ->
                             val poolConfig = uiState.cloudPoolConfigs[provider.id] ?: CloudProviderPoolConfig()
                             CloudProviderCard(
@@ -1917,4 +1922,81 @@ private fun engineHint(cap: ModelCapability): String = when (cap) {
     ModelCapability.VOICE -> "Sherpa-ONNX + Silero VAD"
 }
 
+@Composable
+private fun CloudProxyCard(isConfigured: Boolean) {
+    Card(
+        shape = RoundedCornerShape(18.dp),
+        colors = CardDefaults.cardColors(
+            containerColor = if (isConfigured) {
+                MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+            } else {
+                MaterialTheme.colorScheme.surfaceContainerLow
+            }
+        ),
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                width = 1.dp,
+                color = if (isConfigured) {
+                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.5f)
+                } else {
+                    MaterialTheme.colorScheme.outlineVariant
+                },
+                shape = RoundedCornerShape(18.dp)
+            )
+            .testTag("cloud_proxy_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Cloud,
+                    contentDescription = null,
+                    tint = if (isConfigured) {
+                        MaterialTheme.colorScheme.secondary
+                    } else {
+                        MaterialTheme.colorScheme.primary
+                    }
+                )
+                Text(
+                    text = "Acceso automático para países restringidos",
+                    style = MaterialTheme.typography.titleSmall
+                )
+            }
+            Text(
+                text = "Funciona de forma automática sin que tengas que activar nada: las APIs con bloqueo regional (OpenAI, Claude, Gemini, OpenRouter, etc.) usan el Cloudflare Worker del proyecto; DeepSeek, Kimi y modelos locales van directos (y solo usan el Worker si detectan un bloqueo por país). Tu API key y tus mensajes no se guardan.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Surface(
+                shape = RoundedCornerShape(50),
+                color = if (isConfigured) {
+                    MaterialTheme.colorScheme.secondary
+                } else {
+                    MaterialTheme.colorScheme.surfaceContainerHighest
+                }
+            ) {
+                Text(
+                    text = if (isConfigured) {
+                        "Automático • Solo APIs con bloqueo regional"
+                    } else {
+                        "Pendiente de configurar en GitHub Secrets"
+                    },
+                    style = MaterialTheme.typography.labelSmall,
+                    color = if (isConfigured) {
+                        MaterialTheme.colorScheme.onSecondary
+                    } else {
+                        MaterialTheme.colorScheme.onSurfaceVariant
+                    },
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                )
+            }
+        }
+    }
+}
 

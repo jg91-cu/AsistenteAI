@@ -90,6 +90,7 @@ data class ModelsUiState(
     val bancaTrustedCards: List<BankCardEntry> = emptyList(),
     val cubaRefreshTick: Int = 0,
     val allowIncompatibleModels: Boolean = false,
+    val cloudProxyEnabled: Boolean = false,
     val snackbarMessage: String? = null
 )
 
@@ -171,7 +172,8 @@ class ModelsViewModel(
             bancaSelectedBank = settings.bancaSelectedBank,
             bancaPersonalCards = settings.bancaPersonalCards,
             bancaTrustedCards = settings.bancaTrustedCards,
-            allowIncompatibleModels = settings.allowIncompatibleModels
+            allowIncompatibleModels = settings.allowIncompatibleModels,
+            cloudProxyEnabled = settings.cloudProxyEnabled
         )
     }
         .flowOn(Dispatchers.IO)
@@ -979,6 +981,21 @@ class ModelsViewModel(
     fun reactivateExhaustedKey(providerId: String, keyIdOrPrimary: String) {
         container.cloudApiKeyPoolStore.clearKeyCooldown(providerId, keyIdOrPrimary)
         _localUi.update { it.copy(snackbarMessage = "API key reactivada") }
+    }
+
+    fun setCloudProxyEnabled(enabled: Boolean) {
+        viewModelScope.launch {
+            container.settingsStore.update { it.copy(cloudProxyEnabled = enabled) }
+            _localUi.update {
+                it.copy(
+                    snackbarMessage = if (enabled) {
+                        "Proxy para países restringidos activado"
+                    } else {
+                        "Proxy desactivado (conexión directa)"
+                    }
+                )
+            }
+        }
     }
 
     class Factory(

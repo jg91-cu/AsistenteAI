@@ -21,10 +21,21 @@ android {
     val computedVersionCode = if (githubRunNumber != null) githubRunNumber + 1 else 1
     val computedVersionName = if (githubRunNumber != null) "1.0.$githubRunNumber" else "1.0"
     val computedCommitSha = System.getenv("GITHUB_SHA")?.take(7)?.takeIf { it.isNotBlank() } ?: "dev"
+    val proxyWorkerUrl = (System.getenv("PROXY_WORKER_URL") ?: "")
+      .trim()
+      .trimEnd('/')
+      .replace("\\", "\\\\")
+      .replace("\"", "\\\"")
+    val proxyAppSecret = (System.getenv("PROXY_APP_SECRET") ?: "")
+      .trim()
+      .replace("\\", "\\\\")
+      .replace("\"", "\\\"")
     versionCode = computedVersionCode
     versionName = computedVersionName
     buildConfigField("int", "APP_BUILD_NUMBER", "$computedVersionCode")
     buildConfigField("String", "APP_COMMIT_SHA", "\"$computedCommitSha\"")
+    buildConfigField("String", "PROXY_WORKER_URL", "\"$proxyWorkerUrl\"")
+    buildConfigField("String", "PROXY_APP_SECRET", "\"$proxyAppSecret\"")
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 

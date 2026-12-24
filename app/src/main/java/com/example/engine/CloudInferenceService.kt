@@ -8,6 +8,7 @@ import com.example.data.local.CloudProviderEntity
 import com.example.data.local.CloudProviderType
 import com.example.data.local.MessageRole
 import com.example.data.prefs.AppSettings
+import com.example.data.prefs.SettingsStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.flow.Flow
@@ -34,10 +35,47 @@ import java.util.Locale
 class CloudInferenceService(
     private val context: Context,
     private val okHttpClient: OkHttpClient,
-    private val keyPoolStore: CloudApiKeyPoolStore
+    private val keyPoolStore: CloudApiKeyPoolStore,
+    private val settingsStore: SettingsStore
 ) {
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    private data class ProxyCallResult(
+        val response: okhttp3.Response,
+        val prefetchedErrorBody: String? = null
+    )
+
+    private fun executeWithAutoProxy(originalRequest: Request): ProxyCallResult {
+        val targetUrl = originalRequest.url.toString()
+        val useProxyInitially = CloudProxyHelper.shouldAutoUseProxy(targetUrl)
+        val initialRequest = if (useProxyInitially) {
+            CloudProxyHelper.rewriteRequest(originalRequest, proxyEnabled = true)
+        } else {
+            originalRequest
+        }
+
+        val firstResponse = okHttpClient.newCall(initialRequest).execute()
+        if (firstResponse.isSuccessful ||
+            useProxyInitially ||
+            !CloudProxyHelper.isConfigured() ||
+            !CloudProxyHelper.isAllowedHost(targetUrl) ||
+            (firstResponse.code != 403 && firstResponse.code != 451)
+        ) {
+            return ProxyCallResult(firstResponse)
+        }
+
+        val errBody = firstResponse.body?.string().orEmpty()
+        if (!CloudProxyHelper.isGeoBlockedError(firstResponse.code, errBody)) {
+            return ProxyCallResult(firstResponse, prefetchedErrorBody = errBody)
+        }
+
+        // Regional block detected on a normally direct provider: remember it and retry via Worker.
+        firstResponse.close()
+        CloudProxyHelper.markHostGeoBlocked(originalRequest.url.host)
+        val proxiedRequest = CloudProxyHelper.rewriteRequest(originalRequest, proxyEnabled = true)
+        return ProxyCallResult(okHttpClient.newCall(proxiedRequest).execute())
+    }
 
     suspend fun testConnection(provider: CloudProviderEntity): Result<String> =
         testSingleKey(provider, null).map { it.message }
@@ -73,9 +111,10 @@ class CloudInferenceService(
                 }
             }
 
-            okHttpClient.newCall(requestBuilder.get().build()).execute().use { resp ->
+            val callResult = executeWithAutoProxy(requestBuilder.get().build())
+            callResult.response.use { resp ->
                 val elapsed = System.currentTimeMillis() - start
-                val rawBody = resp.body?.string().orEmpty()
+                val rawBody = callResult.prefetchedErrorBody ?: resp.body?.string().orEmpty()
                 if (!resp.isSuccessful) {
                     val errSnippet = rawBody.take(220)
                     error("HTTP ${resp.code}: ${errSnippet.ifBlank { resp.message }}")
@@ -205,9 +244,12 @@ class CloudInferenceService(
                 var shouldContinueModel = false
                 var shouldBreakToNextKey = false
 
-                okHttpClient.newCall(request).execute().use { response ->
+                val callResult = executeWithAutoProxy(request)
+                callResult.response.use { response ->
                     if (!response.isSuccessful) {
-                        val err = response.body?.string()?.take(350) ?: response.message
+                        val err = (callResult.prefetchedErrorBody ?: response.body?.string().orEmpty())
+                            .take(350)
+                            .ifBlank { response.message }
                         val ex = IllegalStateException("API Error (${response.code}): $err")
                         lastError = ex
 

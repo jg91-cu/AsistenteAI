@@ -94,7 +94,8 @@ data class AppSettings(
     val bancaPersonalCards: List<BankCardEntry> = emptyList(),
     val bancaTrustedCards: List<BankCardEntry> = emptyList(),
     val allowIncompatibleModels: Boolean = false,
-    val autoWebSearchEnabled: Boolean = false
+    val autoWebSearchEnabled: Boolean = false,
+    val cloudProxyEnabled: Boolean = false
 ) {
     fun effectiveSearchFolders(): List<SearchFolderEntry> {
         val cleaned = superPermSearchFolders
@@ -164,6 +165,7 @@ class SettingsStore(private val context: Context) {
         val BANCA_TRUSTED_CARDS_JSON = stringPreferencesKey("banca_trusted_cards_json")
         val ALLOW_INCOMPATIBLE_MODELS = booleanPreferencesKey("allow_incompatible_models")
         val AUTO_WEB_SEARCH_ENABLED = booleanPreferencesKey("auto_web_search_enabled")
+        val CLOUD_PROXY_ENABLED = booleanPreferencesKey("cloud_proxy_enabled")
         val HAS_MIGRATED_ASISTENTE_V2 = booleanPreferencesKey("has_migrated_asistente_v2")
     }
 
@@ -283,7 +285,8 @@ class SettingsStore(private val context: Context) {
             bancaPersonalCards = decodeBankCards(prefs[Keys.BANCA_PERSONAL_CARDS_JSON]),
             bancaTrustedCards = decodeBankCards(prefs[Keys.BANCA_TRUSTED_CARDS_JSON]),
             allowIncompatibleModels = prefs[Keys.ALLOW_INCOMPATIBLE_MODELS] ?: false,
-            autoWebSearchEnabled = prefs[Keys.AUTO_WEB_SEARCH_ENABLED] ?: false
+            autoWebSearchEnabled = prefs[Keys.AUTO_WEB_SEARCH_ENABLED] ?: false,
+            cloudProxyEnabled = prefs[Keys.CLOUD_PROXY_ENABLED] ?: false
         )
     }
 
@@ -362,7 +365,8 @@ class SettingsStore(private val context: Context) {
                 bancaPersonalCards = decodeBankCards(prefs[Keys.BANCA_PERSONAL_CARDS_JSON]),
                 bancaTrustedCards = decodeBankCards(prefs[Keys.BANCA_TRUSTED_CARDS_JSON]),
                 allowIncompatibleModels = prefs[Keys.ALLOW_INCOMPATIBLE_MODELS] ?: false,
-                autoWebSearchEnabled = prefs[Keys.AUTO_WEB_SEARCH_ENABLED] ?: false
+                autoWebSearchEnabled = prefs[Keys.AUTO_WEB_SEARCH_ENABLED] ?: false,
+                cloudProxyEnabled = prefs[Keys.CLOUD_PROXY_ENABLED] ?: false
             )
             val updated = transform(current)
             prefs[Keys.THEME_MODE] = updated.themeMode.name
@@ -451,6 +455,7 @@ class SettingsStore(private val context: Context) {
             )
             prefs[Keys.ALLOW_INCOMPATIBLE_MODELS] = updated.allowIncompatibleModels
             prefs[Keys.AUTO_WEB_SEARCH_ENABLED] = updated.autoWebSearchEnabled
+            prefs[Keys.CLOUD_PROXY_ENABLED] = updated.cloudProxyEnabled
         }
     }
 

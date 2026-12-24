@@ -57,6 +57,8 @@ jobs:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          PROXY_WORKER_URL: ${{ secrets.PROXY_WORKER_URL }}
+          PROXY_APP_SECRET: ${{ secrets.PROXY_APP_SECRET }}
         run: ./gradlew assembleRelease --no-daemon
 
       - name: Locate, sign (v1+v2+v3), and verify release APK
