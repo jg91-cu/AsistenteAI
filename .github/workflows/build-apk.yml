@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build-release-apk:
@@ -48,14 +48,36 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: ./gradlew assembleRelease --no-daemon
 
+      - name: Copy APK with fixed filename
+        run: |
+          APK_FILE=$(ls app/build/outputs/apk/release/*.apk | head -n 1)
+          if [ -z "$APK_FILE" ]; then
+            echo "::error::No se encontró ningún APK en app/build/outputs/apk/release/"
+            exit 1
+          fi
+          cp "$APK_FILE" "${GITHUB_WORKSPACE}/AsistenteAI.apk"
+
+      - name: Publish latest GitHub Release with direct APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: "Última versión (APK firmada)"
+          body: |
+            Descarga directa de la última APK firmada generada automáticamente desde `main`.
+
+            - Enlace directo: https://github.com/${{ github.repository }}/releases/latest/download/AsistenteAI.apk
+            - Commit: `${{ github.sha }}`
+          files: ${{ github.workspace }}/AsistenteAI.apk
+          make_latest: "true"
+
       - name: Upload signed APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: AsistenteAI-release-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: ${{ github.workspace }}/AsistenteAI.apk
           if-no-files-found: error
           retention-days: 30
 
-      - name: Remove decoded keystore
+      - name: Remove decoded keystore and temp APK
         if: always()
-        run: rm -f "${GITHUB_WORKSPACE}/my-upload-key.jks"
+        run: rm -f "${GITHUB_WORKSPACE}/my-upload-key.jks" "${GITHUB_WORKSPACE}/AsistenteAI.apk"
