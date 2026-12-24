@@ -147,8 +147,9 @@ jobs:
           SYNC_DATE=$(date -u +"%Y-%m-%d %H:%M UTC")
           PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           SHORT_NOTES=$(git log -n 4 --no-merges --pretty=format:"- %s" || true)
+          APK_SHA256=$(sha256sum "${GITHUB_WORKSPACE}/AsistenteAI.apk" | awk '{print $1}')
 
-          python3 - <<'PY' "${VERSION_CODE}" "${VERSION_NAME}" "${SHORT_SHA}" "${PUBLISHED_AT}" "https://github.com/${{ github.repository }}/releases/latest/download/AsistenteAI.apk" "${SHORT_NOTES}" "${GITHUB_WORKSPACE}/version.json"
+          python3 - <<'PY' "${VERSION_CODE}" "${VERSION_NAME}" "${SHORT_SHA}" "${PUBLISHED_AT}" "https://github.com/${{ github.repository }}/releases/latest/download/AsistenteAI.apk" "${SHORT_NOTES}" "${APK_SHA256}" "${GITHUB_WORKSPACE}/version.json"
           import json, sys
           data = {
               "versionCode": int(sys.argv[1]),
@@ -157,8 +158,9 @@ jobs:
               "publishedAt": sys.argv[4],
               "downloadUrl": sys.argv[5],
               "notes": sys.argv[6],
+              "sha256": sys.argv[7],
           }
-          with open(sys.argv[7], "w", encoding="utf-8") as f:
+          with open(sys.argv[8], "w", encoding="utf-8") as f:
               json.dump(data, f, ensure_ascii=False, indent=2)
           PY
 
@@ -169,6 +171,7 @@ jobs:
             echo ""
             echo "- Versión: \`v${VERSION_NAME}\` (versionCode \`${VERSION_CODE}\`)"
             echo "- Archivo: \`AsistenteAI.apk\` (APK firmada)"
+            echo "- SHA-256: \`${APK_SHA256}\`"
             echo "- Fecha de compilación: ${SYNC_DATE}"
             echo "- Commit: \`${{ github.sha }}\`"
             echo ""
