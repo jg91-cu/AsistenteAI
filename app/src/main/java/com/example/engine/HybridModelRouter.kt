@@ -374,6 +374,121 @@ object HybridModelRouter {
         verifiedProviders: List<CloudProviderEntity>
     ): Pair<CloudProviderEntity, String>? = rankCloudModels(intent, verifiedProviders).firstOrNull()
 
+    fun isMoreContextRequest(prompt: String): Boolean {
+        val norm = normalizeText(prompt)
+        if (norm.isBlank()) return false
+        val phrases = listOf(
+            "mas contexto",
+            "mas detalle",
+            "mas detalles",
+            "mas informacion",
+            "mas info",
+            "dame mas",
+            "dime mas",
+            "cuentame mas",
+            "explica mas",
+            "explicame mas",
+            "explica mejor",
+            "explicame mejor",
+            "amplia",
+            "ampliar",
+            "amplia la respuesta",
+            "profundiza",
+            "profundizar",
+            "a fondo",
+            "mas completo",
+            "mas profunda",
+            "mas profundo",
+            "detalla",
+            "detallame",
+            "desarrolla mas",
+            "more context",
+            "more detail",
+            "more details",
+            "more info",
+            "more information",
+            "tell me more",
+            "explain more",
+            "go deeper",
+            "elaborate",
+            "expand on"
+        )
+        return phrases.any { it in norm }
+    }
+
+    fun indicatesInsufficientContext(response: String): Boolean {
+        val norm = normalizeText(response)
+        if (norm.isBlank()) return false
+        val phrases = listOf(
+            "no tengo mas informacion",
+            "no tengo informacion suficiente",
+            "no tengo suficiente informacion",
+            "no tengo suficiente contexto",
+            "no tengo mas contexto",
+            "no dispongo de mas informacion",
+            "no dispongo de suficiente informacion",
+            "no cuento con suficiente informacion",
+            "no cuento con mas informacion",
+            "no puedo proporcionar mas",
+            "no puedo dar mas detalles",
+            "no puedo ampliar",
+            "necesito mas contexto",
+            "necesito mas informacion",
+            "falta contexto",
+            "no hay suficiente informacion",
+            "no se exactamente",
+            "mi conocimiento es limitado",
+            "i don't have more information",
+            "i do not have more information",
+            "i don't have enough context",
+            "i don't have enough information",
+            "insufficient context",
+            "insufficient information",
+            "cannot provide more details",
+            "can't provide more details",
+            "unable to elaborate",
+            "need more context"
+        )
+        return phrases.any { it in norm }
+    }
+
+    fun findLargerLocalModel(
+        currentModel: LocalModelEntity,
+        readyModels: List<LocalModelEntity>,
+        intent: PromptIntent
+    ): LocalModelEntity? {
+        val eligible = readyModels.filter { candidate ->
+            if (candidate.id == currentModel.id) return@filter false
+            if (!candidate.isDownloaded) return@filter false
+            if (candidate.capability == ModelCapability.AUDIO.name ||
+                candidate.capability == ModelCapability.VOICE.name ||
+                candidate.capability == ModelCapability.IMAGE.name
+            ) {
+                return@filter false
+            }
+            val matchesCap = when (intent) {
+                PromptIntent.VISION -> candidate.supportsCapability(ModelCapability.VISION)
+                PromptIntent.IMAGE_GENERATION -> false
+                else -> candidate.supportsCapability(ModelCapability.CHAT)
+            }
+            if (!matchesCap) return@filter false
+            val biggerParams = candidate.parameterBillions > currentModel.parameterBillions + 0.15f
+            val biggerContextSameSize =
+                candidate.parameterBillions >= currentModel.parameterBillions - 0.1f &&
+                    candidate.contextLimit > currentModel.contextLimit
+            biggerParams || biggerContextSameSize
+        }
+        return eligible.maxWithOrNull(
+            compareBy<LocalModelEntity> { it.parameterBillions }
+                .thenBy { it.contextLimit }
+        )
+    }
+
+    private fun normalizeText(text: String): String {
+        val decomposed = java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFD)
+        return decomposed.replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "").lowercase().trim()
+    }
+
     private fun containsAny(text: String, vararg terms: String): Boolean =
         terms.any { it in text }
 }

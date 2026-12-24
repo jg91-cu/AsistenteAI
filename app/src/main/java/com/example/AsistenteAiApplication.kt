@@ -21,6 +21,7 @@ import com.example.engine.GoogleWorkspacePluginExecutor
 import com.example.engine.LocalInferenceEngine
 import com.example.engine.ModelDownloadManager
 import com.example.engine.SherpaOnnxSpeechEngine
+import com.example.engine.WebSearchService
 import com.tom_roush.pdfbox.android.PDFBoxResourceLoader
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -73,6 +74,10 @@ class AppContainer(private val app: Application) {
 
     val appUpdateChecker: AppUpdateChecker by lazy {
         AppUpdateChecker(app, okHttpClient)
+    }
+
+    val webSearchService: WebSearchService by lazy {
+        WebSearchService(okHttpClient)
     }
 
     val modelDownloadManager: ModelDownloadManager by lazy {

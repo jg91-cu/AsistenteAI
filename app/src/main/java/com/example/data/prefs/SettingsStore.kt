@@ -93,7 +93,8 @@ data class AppSettings(
     val bancaSelectedBank: String = "BANMET",
     val bancaPersonalCards: List<BankCardEntry> = emptyList(),
     val bancaTrustedCards: List<BankCardEntry> = emptyList(),
-    val allowIncompatibleModels: Boolean = false
+    val allowIncompatibleModels: Boolean = false,
+    val autoWebSearchEnabled: Boolean = false
 ) {
     fun effectiveSearchFolders(): List<SearchFolderEntry> {
         val cleaned = superPermSearchFolders
@@ -162,6 +163,7 @@ class SettingsStore(private val context: Context) {
         val BANCA_PERSONAL_CARDS_JSON = stringPreferencesKey("banca_personal_cards_json")
         val BANCA_TRUSTED_CARDS_JSON = stringPreferencesKey("banca_trusted_cards_json")
         val ALLOW_INCOMPATIBLE_MODELS = booleanPreferencesKey("allow_incompatible_models")
+        val AUTO_WEB_SEARCH_ENABLED = booleanPreferencesKey("auto_web_search_enabled")
         val HAS_MIGRATED_ASISTENTE_V2 = booleanPreferencesKey("has_migrated_asistente_v2")
     }
 
@@ -280,7 +282,8 @@ class SettingsStore(private val context: Context) {
             bancaSelectedBank = prefs[Keys.BANCA_SELECTED_BANK]?.takeIf { it.isNotBlank() } ?: "BANMET",
             bancaPersonalCards = decodeBankCards(prefs[Keys.BANCA_PERSONAL_CARDS_JSON]),
             bancaTrustedCards = decodeBankCards(prefs[Keys.BANCA_TRUSTED_CARDS_JSON]),
-            allowIncompatibleModels = prefs[Keys.ALLOW_INCOMPATIBLE_MODELS] ?: false
+            allowIncompatibleModels = prefs[Keys.ALLOW_INCOMPATIBLE_MODELS] ?: false,
+            autoWebSearchEnabled = prefs[Keys.AUTO_WEB_SEARCH_ENABLED] ?: false
         )
     }
 
@@ -358,7 +361,8 @@ class SettingsStore(private val context: Context) {
                 bancaSelectedBank = prefs[Keys.BANCA_SELECTED_BANK]?.takeIf { it.isNotBlank() } ?: "BANMET",
                 bancaPersonalCards = decodeBankCards(prefs[Keys.BANCA_PERSONAL_CARDS_JSON]),
                 bancaTrustedCards = decodeBankCards(prefs[Keys.BANCA_TRUSTED_CARDS_JSON]),
-                allowIncompatibleModels = prefs[Keys.ALLOW_INCOMPATIBLE_MODELS] ?: false
+                allowIncompatibleModels = prefs[Keys.ALLOW_INCOMPATIBLE_MODELS] ?: false,
+                autoWebSearchEnabled = prefs[Keys.AUTO_WEB_SEARCH_ENABLED] ?: false
             )
             val updated = transform(current)
             prefs[Keys.THEME_MODE] = updated.themeMode.name
@@ -446,6 +450,7 @@ class SettingsStore(private val context: Context) {
                     .filter { it.alias.isNotBlank() && it.cardNumber.isNotBlank() }
             )
             prefs[Keys.ALLOW_INCOMPATIBLE_MODELS] = updated.allowIncompatibleModels
+            prefs[Keys.AUTO_WEB_SEARCH_ENABLED] = updated.autoWebSearchEnabled
         }
     }
 

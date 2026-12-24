@@ -268,6 +268,14 @@ fun ParametersOptimizationScreen(
                         checked = settings.streamResponses,
                         onCheckedChange = { v -> viewModel.updateSettings { it.copy(streamResponses = v) } }
                     )
+
+                    SwitchRow(
+                        title = "Búsqueda web automática",
+                        subtitle = "Consulta internet solo cuando haya conexión y la pregunta necesite datos recientes (desactivada por defecto)",
+                        checked = settings.autoWebSearchEnabled,
+                        switchTag = "auto_web_search_switch",
+                        onCheckedChange = { v -> viewModel.updateSettings { it.copy(autoWebSearchEnabled = v) } }
+                    )
                 }
             }
 

@@ -37,6 +37,7 @@ import com.example.engine.LoadedEngineState
 import com.example.engine.MediaFileMatch
 import com.example.engine.ParsedDocument
 import com.example.engine.ToolTagSanitizer
+import com.example.engine.WebSearchLogic
 import com.example.ui.i18n.stringsForLanguage
 import com.example.agent.AgentStatus
 import kotlinx.coroutines.Dispatchers
@@ -54,6 +55,9 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 
 data class ChatUiState(
@@ -967,6 +971,40 @@ class ChatViewModel(
                     )
                 }
 
+                val webSearchContext = if (
+                    (decision is HybridRouteDecision.UseCloud || decision is HybridRouteDecision.UseLocal) &&
+                    settings.autoWebSearchEnabled &&
+                    !isPluginServiceReq &&
+                    !wantsImageGen &&
+                    imgUri == null &&
+                    !hasDocument &&
+                    HybridModelRouter.hasValidatedInternet(context) &&
+                    WebSearchLogic.needsWebSearch(promptForModel)
+                ) {
+                    chatDao.upsertMessage(
+                        assistantMsg.copy(
+                            content = "Buscando información actualizada en internet...",
+                            modelLabel = settings.agentName
+                        )
+                    )
+                    val searchResults = runCatching {
+                        container.webSearchService.search(
+                            query = promptForModel,
+                            languageCode = settings.languageCode,
+                            maxResults = 4
+                        )
+                    }.getOrDefault(emptyList())
+                    val todayIso = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+                    WebSearchLogic.formatResultsForPrompt(promptForModel, searchResults, todayIso)
+                } else {
+                    ""
+                }
+                val effectiveLocalSystemPrompt = if (webSearchContext.isNotBlank()) {
+                    "$localSystemPrompt\n\n$webSearchContext"
+                } else {
+                    localSystemPrompt
+                }
+
                 when (decision) {
                     is HybridRouteDecision.Unavailable -> {
                         val guidanceText = when {
@@ -998,6 +1036,11 @@ class ChatViewModel(
                             sessionTopicSummary = cloudTopicSummary,
                             pluginCapabilitiesBlock = ""
                         )
+                        val effectiveCloudSystemPrompt = if (webSearchContext.isNotBlank()) {
+                            "$cloudSystemPrompt\n\n$webSearchContext"
+                        } else {
+                            cloudSystemPrompt
+                        }
 
                         var cloudSucceeded = false
                         for ((candidateProvider, candidateModelId) in decision.candidates) {
@@ -1007,7 +1050,7 @@ class ChatViewModel(
                                 val cloudFlow = container.cloudInferenceService.streamChat(
                                     provider = chosenProvider,
                                     history = cloudHistory,
-                                    systemPrompt = cloudSystemPrompt,
+                                    systemPrompt = effectiveCloudSystemPrompt,
                                     attachedImageUri = imgUri,
                                     settings = settings
                                 )
@@ -1040,7 +1083,7 @@ class ChatViewModel(
                                         session = session,
                                         prompt = promptForModel,
                                         imgUri = imgUri,
-                                        systemPrompt = localSystemPrompt,
+                                        systemPrompt = effectiveLocalSystemPrompt,
                                         history = history,
                                         assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
                                         settings = settings,
@@ -1061,33 +1104,152 @@ class ChatViewModel(
                         }
                     }
                     is HybridRouteDecision.UseLocal -> {
-                        modelLabel = decision.model.name
-                        chatDao.upsertMessage(assistantMsg.copy(modelLabel = modelLabel))
+                        val canEscalateLocally = !isPluginServiceReq &&
+                            !wantsImageGen &&
+                            imgUri == null
+                        val devProfile = if (canEscalateLocally) {
+                            runCatching { com.example.engine.DeviceAdvisor.inspect(context) }.getOrNull()
+                        } else null
+                        val readyLargerCandidates = if (canEscalateLocally) {
+                            currentUi.downloadedLocalModels.filter { candidate ->
+                                candidate.isDownloaded &&
+                                    candidate.filePath.isNotBlank() &&
+                                    java.io.File(candidate.filePath).exists() &&
+                                    (settings.allowIncompatibleModels ||
+                                        com.example.engine.DeviceAdvisor.assessCompatibility(candidate, devProfile) !=
+                                        com.example.engine.ModelCompatibilityTier.INCOMPATIBLE)
+                            }
+                        } else emptyList()
+                        val largerModel = if (canEscalateLocally) {
+                            HybridModelRouter.findLargerLocalModel(
+                                currentModel = decision.model,
+                                readyModels = readyLargerCandidates,
+                                intent = decision.intent
+                            )
+                        } else null
+                        val wantsMoreContext = canEscalateLocally &&
+                            history.size > 1 &&
+                            HybridModelRouter.isMoreContextRequest(promptForModel)
+                        val escalationStatusText =
+                            "Claro, estoy buscando mayor información para darte una respuesta más detallada..."
+
+                        val initialModel = if (wantsMoreContext && largerModel != null) largerModel else decision.model
+                        modelLabel = initialModel.name
+                        if (wantsMoreContext && largerModel != null) {
+                            chatDao.upsertMessage(
+                                assistantMsg.copy(
+                                    content = escalationStatusText,
+                                    modelLabel = modelLabel
+                                )
+                            )
+                        } else {
+                            chatDao.upsertMessage(assistantMsg.copy(modelLabel = modelLabel))
+                        }
                         try {
-                            executeLocalModelInference(
-                                model = decision.model,
+                            val canEscalateAfterFirstReply = !wantsMoreContext && largerModel != null
+                            val firstReply = executeLocalModelInference(
+                                model = initialModel,
                                 session = session,
                                 prompt = promptForModel,
                                 imgUri = imgUri,
-                                systemPrompt = localSystemPrompt,
+                                systemPrompt = effectiveLocalSystemPrompt,
                                 history = history,
                                 assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
                                 settings = settings,
                                 startMs = startMs,
                                 speakReply = speakReply,
+                                suppressTts = canEscalateAfterFirstReply,
                                 allowPluginExecution = isPluginServiceReq
                             )
+                            if (canEscalateAfterFirstReply &&
+                                largerModel != null &&
+                                HybridModelRouter.indicatesInsufficientContext(firstReply)
+                            ) {
+                                modelLabel = largerModel.name
+                                chatDao.upsertMessage(
+                                    assistantMsg.copy(
+                                        content = escalationStatusText,
+                                        modelLabel = modelLabel
+                                    )
+                                )
+                                try {
+                                    executeLocalModelInference(
+                                        model = largerModel,
+                                        session = session,
+                                        prompt = promptForModel,
+                                        imgUri = imgUri,
+                                        systemPrompt = effectiveLocalSystemPrompt,
+                                        history = history,
+                                        assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
+                                        settings = settings,
+                                        startMs = startMs,
+                                        speakReply = speakReply,
+                                        suppressTts = false,
+                                        allowPluginExecution = false
+                                    )
+                                } catch (ce: kotlinx.coroutines.CancellationException) {
+                                    throw ce
+                                } catch (_: Exception) {
+                                    // Keep the first reply if loading the larger model fails (e.g. RAM pressure)
+                                    modelLabel = initialModel.name
+                                    chatDao.upsertMessage(
+                                        assistantMsg.copy(
+                                            content = firstReply,
+                                            modelLabel = modelLabel,
+                                            latencyMs = System.currentTimeMillis() - startMs
+                                        )
+                                    )
+                                    if (speakReply) {
+                                        container.agentManager.speakAssistantReply(firstReply, forceSpeak = true)
+                                    }
+                                }
+                            } else if (canEscalateAfterFirstReply && speakReply && firstReply.isNotBlank()) {
+                                container.agentManager.speakAssistantReply(firstReply, forceSpeak = true)
+                            }
                         } catch (ce: kotlinx.coroutines.CancellationException) {
                             throw ce
                         } catch (localErr: Exception) {
-                            val noCloudConnection = !HybridModelRouter.hasValidatedInternet(context) ||
-                                decision.hasConfiguredCloudButUnreachable ||
-                                currentUi.enabledCloudProviders.isEmpty()
-                            if (noCloudConnection) {
-                                saveCloudUnavailableResponse(assistantMsg, settings, appStrings.cloudUnavailableMessage, startMs, speakReply)
-                                modelLabel = settings.agentName
+                            if (wantsMoreContext && largerModel != null && initialModel.id == largerModel.id) {
+                                // Fallback to original model if the larger model could not be loaded
+                                modelLabel = decision.model.name
+                                chatDao.upsertMessage(assistantMsg.copy(modelLabel = modelLabel))
+                                try {
+                                    executeLocalModelInference(
+                                        model = decision.model,
+                                        session = session,
+                                        prompt = promptForModel,
+                                        imgUri = imgUri,
+                                        systemPrompt = effectiveLocalSystemPrompt,
+                                        history = history,
+                                        assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
+                                        settings = settings,
+                                        startMs = startMs,
+                                        speakReply = speakReply,
+                                        allowPluginExecution = isPluginServiceReq
+                                    )
+                                } catch (ce2: kotlinx.coroutines.CancellationException) {
+                                    throw ce2
+                                } catch (_: Exception) {
+                                    val noCloudConnection = !HybridModelRouter.hasValidatedInternet(context) ||
+                                        decision.hasConfiguredCloudButUnreachable ||
+                                        currentUi.enabledCloudProviders.isEmpty()
+                                    if (noCloudConnection) {
+                                        saveCloudUnavailableResponse(assistantMsg, settings, appStrings.cloudUnavailableMessage, startMs, speakReply)
+                                        modelLabel = settings.agentName
+                                    } else {
+                                        throw localErr
+                                    }
+                                }
                             } else {
-                                throw localErr
+                                val noCloudConnection = !HybridModelRouter.hasValidatedInternet(context) ||
+                                    decision.hasConfiguredCloudButUnreachable ||
+                                    currentUi.enabledCloudProviders.isEmpty()
+                                if (noCloudConnection) {
+                                    saveCloudUnavailableResponse(assistantMsg, settings, appStrings.cloudUnavailableMessage, startMs, speakReply)
+                                    modelLabel = settings.agentName
+                                } else {
+                                    throw localErr
+                                }
                             }
                         }
                     }
@@ -1138,8 +1300,9 @@ class ChatViewModel(
         settings: AppSettings,
         startMs: Long,
         speakReply: Boolean = false,
+        suppressTts: Boolean = false,
         allowPluginExecution: Boolean = false
-    ) {
+    ): String {
         val baseCap = runCatching { ModelCapability.valueOf(model.capability) }
             .getOrDefault(ModelCapability.CHAT)
         val targetCap = when {
@@ -1159,18 +1322,20 @@ class ChatViewModel(
             container.localInferenceEngine.loadModel(model, settings, forceCapability = targetCap).getOrThrow()
         }
 
-        when {
+        return when {
             targetCap == ModelCapability.IMAGE -> {
                 val imgPrompt = prompt.removePrefix("/imagine ").trim()
                 val path = container.localInferenceEngine.generateImageLocally(imgPrompt).getOrThrow()
                 val elapsed = System.currentTimeMillis() - startMs
+                val txt = "Generated local image for: **$imgPrompt**"
                 chatDao.upsertMessage(
                     assistantMsg.copy(
-                        content = "Generated local image for: **$imgPrompt**",
+                        content = txt,
                         generatedImagePath = path,
                         latencyMs = elapsed
                     )
                 )
+                txt
             }
             imgUri != null && targetCap == ModelCapability.VISION -> {
                 val text = container.localInferenceEngine.analyzeImageLocally(
@@ -1178,9 +1343,11 @@ class ChatViewModel(
                     prompt = prompt.ifBlank { "Describe this image in detail." }
                 ).getOrThrow()
                 val elapsed = System.currentTimeMillis() - startMs
+                val stripped = ToolTagSanitizer.strip(text)
                 chatDao.upsertMessage(
-                    assistantMsg.copy(content = ToolTagSanitizer.strip(text), latencyMs = elapsed)
+                    assistantMsg.copy(content = stripped, latencyMs = elapsed)
                 )
+                stripped
             }
             else -> {
                 val contextBlock = ConversationMemoryHelper.buildLocalConversationContext(
@@ -1200,7 +1367,7 @@ class ChatViewModel(
                         tokenFlow = tokenFlow,
                         assistantMsg = assistantMsg,
                         startMs = startMs,
-                        speakReply = speakReply,
+                        speakReply = speakReply && !suppressTts,
                         allowPluginExecution = allowPluginExecution,
                         userPromptForLog = prompt
                     )
@@ -1217,7 +1384,7 @@ class ChatViewModel(
                         tokenFlow = retryFlow,
                         assistantMsg = assistantMsg,
                         startMs = startMs,
-                        speakReply = speakReply,
+                        speakReply = speakReply && !suppressTts,
                         allowPluginExecution = false,
                         userPromptForLog = prompt
                     )
@@ -1254,7 +1421,7 @@ class ChatViewModel(
         speakReply: Boolean = false,
         allowPluginExecution: Boolean = true,
         userPromptForLog: String = ""
-    ) {
+    ): String {
         val buffer = StringBuilder()
         var chunkCount = 0
         var lastDbFlush = 0L
@@ -1335,6 +1502,7 @@ class ChatViewModel(
         if (speakReply) {
             container.agentManager.speakAssistantReply(finalContent, forceSpeak = true)
         }
+        return finalContent
     }
 
     fun regenerateLastResponse() {
