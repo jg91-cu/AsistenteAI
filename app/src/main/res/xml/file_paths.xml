@@ -2,4 +2,5 @@
 <paths xmlns:android="http://schemas.android.com/apk/res/android">
     <cache-path name="camera_images" path="camera/" />
     <files-path name="model_images" path="generated_images/" />
+    <files-path name="generated_docs" path="generated_docs/" />
 </paths>

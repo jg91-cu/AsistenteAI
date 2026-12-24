@@ -38,7 +38,8 @@ sealed interface HybridRouteDecision {
     data class Unavailable(
         val reason: String,
         val cloudConnectionFailed: Boolean = false,
-        val needsAnyModels: Boolean = false
+        val needsAnyModels: Boolean = false,
+        val missingImageModel: Boolean = false
     ) : HybridRouteDecision
 }
 
@@ -73,12 +74,7 @@ object HybridModelRouter {
         wantsImageGen: Boolean
     ): PromptIntent {
         val lower = prompt.lowercase()
-        if (wantsImageGen || lower.startsWith("/imagine ") || containsAny(
-                lower,
-                "genera una imagen", "genera una foto", "crea una imagen", "dibuja ",
-                "generate an image", "create an image", "draw "
-            )
-        ) {
+        if (wantsImageGen || ImagePromptHelper.isExplicitImageRequest(prompt)) {
             return PromptIntent.IMAGE_GENERATION
         }
         if (hasImage) return PromptIntent.VISION
@@ -151,7 +147,8 @@ object HybridModelRouter {
                 HybridRouteDecision.Unavailable(
                     reason = "No local image generation model downloaded. Download one in Models -> Catalog -> Image.",
                     cloudConnectionFailed = false,
-                    needsAnyModels = hasNoModelsAtAll
+                    needsAnyModels = hasNoModelsAtAll,
+                    missingImageModel = true
                 )
             }
         }

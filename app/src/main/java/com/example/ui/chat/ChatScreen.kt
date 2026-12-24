@@ -169,6 +169,7 @@ import com.example.data.prefs.SpeechRecognitionMode
 import com.example.engine.BancaRemotaPluginExecutor
 import com.example.engine.BancaWorkflowPhase
 import com.example.engine.ChatMediaAction
+import com.example.engine.DocumentExportHelper
 import com.example.engine.EtecsaPluginExecutor
 import com.example.engine.MediaFileMatch
 import com.example.engine.SherpaOnnxSpeechEngine
@@ -207,11 +208,86 @@ fun ChatScreen(
     var showAttachmentSheet by remember { mutableStateOf(false) }
     var pendingCameraUri by remember { mutableStateOf<android.net.Uri?>(null) }
     var showOverlayPermissionDialog by remember { mutableStateOf(false) }
+    var missingAttachmentModelType by remember { mutableStateOf<String?>(null) }
 
     val copyMessageToClipboard: (String) -> Unit = { text ->
         clipboard.setText(AnnotatedString(text))
         scope.launch {
             snackbarHostState.showSnackbar(strings.copiedToClipboardMsg)
+        }
+    }
+
+    var pendingSaveDocFile by remember { mutableStateOf<File?>(null) }
+
+    val saveDocLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val destUri = result.data?.data
+        val srcFile = pendingSaveDocFile
+        pendingSaveDocFile = null
+        if (result.resultCode == Activity.RESULT_OK && destUri != null && srcFile != null && srcFile.exists()) {
+            scope.launch {
+                val saved = runCatching {
+                    context.contentResolver.openOutputStream(destUri)?.use { out ->
+                        srcFile.inputStream().use { input -> input.copyTo(out) }
+                    } ?: error("No output stream")
+                }.isSuccess
+                snackbarHostState.showSnackbar(
+                    if (saved) "Archivo guardado: ${srcFile.name}" else "No se pudo guardar el archivo."
+                )
+            }
+        }
+    }
+
+    val openGeneratedDocument: (String, String) -> Unit = { path, name ->
+        val file = File(path)
+        if (!file.exists()) {
+            scope.launch { snackbarHostState.showSnackbar("El archivo ya no está disponible.") }
+        } else {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val mime = DocumentExportHelper.mimeTypeForFileName(name)
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, mime)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val opened = runCatching { context.startActivity(viewIntent) }.isSuccess
+            if (!opened) {
+                scope.launch {
+                    snackbarHostState.showSnackbar("No hay una app instalada para abrir .$mime. Usa Guardar o Compartir.")
+                }
+            }
+        }
+    }
+
+    val saveGeneratedDocument: (String, String) -> Unit = { path, name ->
+        val file = File(path)
+        if (!file.exists()) {
+            scope.launch { snackbarHostState.showSnackbar("El archivo ya no está disponible.") }
+        } else {
+            pendingSaveDocFile = file
+            val createIntent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
+                addCategory(Intent.CATEGORY_OPENABLE)
+                type = DocumentExportHelper.mimeTypeForFileName(name)
+                putExtra(Intent.EXTRA_TITLE, name)
+            }
+            saveDocLauncher.launch(createIntent)
+        }
+    }
+
+    val shareGeneratedDocument: (String, String) -> Unit = { path, name ->
+        val file = File(path)
+        if (!file.exists()) {
+            scope.launch { snackbarHostState.showSnackbar("El archivo ya no está disponible.") }
+        } else {
+            val uri = FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", file)
+            val mime = DocumentExportHelper.mimeTypeForFileName(name)
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = mime
+                putExtra(Intent.EXTRA_STREAM, uri)
+                putExtra(Intent.EXTRA_SUBJECT, name)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            context.startActivity(Intent.createChooser(shareIntent, "Compartir $name"))
         }
     }
 
@@ -231,7 +307,14 @@ fun ChatScreen(
     ) {
         modelSupportsVision(uiState)
     }
-    val supportsDocument = true
+    val supportsDocument = remember(
+        uiState.engineState.loadedChatModel,
+        uiState.downloadedLocalModels,
+        uiState.enabledCloudProviders,
+        uiState.isOnline
+    ) {
+        modelSupportsDocument(uiState)
+    }
     val supportsLocalImageGen = uiState.engineState.loadedImageModel != null ||
         uiState.downloadedLocalModels.any { it.capability == ModelCapability.IMAGE.name }
 
@@ -554,6 +637,9 @@ fun ChatScreen(
                                     onNavigateToModels = onNavigateToModels,
                                     onCopy = { copyMessageToClipboard(msg.content) },
                                     onShare = { shareMessageText(msg.content) },
+                                    onOpenDocument = openGeneratedDocument,
+                                    onSaveDocument = saveGeneratedDocument,
+                                    onShareDocument = shareGeneratedDocument,
                                     onEdit = if (msg.role == MessageRole.USER.name) {
                                         { editingMessage = msg }
                                     } else null,
@@ -627,13 +713,17 @@ fun ChatScreen(
                                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(14.dp))
-                                    .clickable(enabled = supportsVision) {
+                                    .clickable {
                                         showAttachmentSheet = false
-                                        val hasCam = ContextCompat.checkSelfPermission(
-                                            context, Manifest.permission.CAMERA
-                                        ) == PackageManager.PERMISSION_GRANTED
-                                        if (hasCam) launchCameraCapture()
-                                        else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                        if (!supportsVision) {
+                                            missingAttachmentModelType = "photo"
+                                        } else {
+                                            val hasCam = ContextCompat.checkSelfPermission(
+                                                context, Manifest.permission.CAMERA
+                                            ) == PackageManager.PERMISSION_GRANTED
+                                            if (hasCam) launchCameraCapture()
+                                            else cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
+                                        }
                                     }
                                     .testTag("attach_sheet_camera")
                             )
@@ -652,36 +742,49 @@ fun ChatScreen(
                                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(14.dp))
-                                    .clickable(enabled = supportsVision) {
+                                    .clickable {
                                         showAttachmentSheet = false
-                                        photoPickerLauncher.launch(
-                                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                                        )
+                                        if (!supportsVision) {
+                                            missingAttachmentModelType = "photo"
+                                        } else {
+                                            photoPickerLauncher.launch(
+                                                PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                            )
+                                        }
                                     }
                                     .testTag("attach_sheet_images")
                             )
                             ListItem(
                                 headlineContent = { Text(strings.attachDocument) },
-                                supportingContent = { Text(strings.attachDocumentSubtitle) },
+                                supportingContent = {
+                                    Text(
+                                        if (supportsDocument) strings.attachDocumentSubtitle
+                                        else "Requiere un modelo local de Chat o una API en la nube"
+                                    )
+                                },
                                 leadingContent = {
                                     Icon(
                                         Icons.Rounded.Description,
                                         contentDescription = strings.attachDocument,
-                                        tint = MaterialTheme.colorScheme.tertiary
+                                        tint = if (supportsDocument) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant
                                     )
                                 },
                                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                                 modifier = Modifier
                                     .clip(RoundedCornerShape(14.dp))
-                                    .clickable(enabled = supportsDocument) {
+                                    .clickable {
                                         showAttachmentSheet = false
-                                        documentPickerLauncher.launch(
-                                            arrayOf(
-                                                "application/pdf",
-                                                "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                                                "text/*"
+                                        if (!supportsDocument) {
+                                            missingAttachmentModelType = "document"
+                                        } else {
+                                            documentPickerLauncher.launch(
+                                                arrayOf(
+                                                    "application/pdf",
+                                                    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                                                    "text/*"
+                                                )
                                             )
-                                        )
+                                        }
                                     }
                                     .testTag("attach_sheet_document")
                             )
@@ -1011,6 +1114,60 @@ fun ChatScreen(
             }
         )
     }
+
+    missingAttachmentModelType?.let { type ->
+        val isPhoto = type == "photo"
+        AlertDialog(
+            onDismissRequest = { missingAttachmentModelType = null },
+            title = {
+                Text(
+                    if (isPhoto) "Se requiere un modelo de visión"
+                    else "Se requiere un modelo para documentos"
+                )
+            },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text(
+                        if (isPhoto) {
+                            "Para analizar una foto, primero descarga un modelo local de Visión o conecta una API en la nube compatible. Después podrás subir la foto."
+                        } else {
+                            "Para analizar un documento, primero descarga un modelo local de Chat o conecta una API en la nube. Después podrás subir el archivo."
+                        }
+                    )
+                    Button(
+                        onClick = {
+                            missingAttachmentModelType = null
+                            onNavigateToModelsTab(ModelsTab.CATALOG)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("missing_attachment_download_local_button")
+                    ) {
+                        Text("Descargar modelo local")
+                    }
+                    FilledTonalButton(
+                        onClick = {
+                            missingAttachmentModelType = null
+                            onNavigateToModelsTab(ModelsTab.CLOUD_APIS)
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .testTag("missing_attachment_connect_cloud_button")
+                    ) {
+                        Text("Conectar API en la nube")
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = { missingAttachmentModelType = null },
+                    modifier = Modifier.testTag("missing_attachment_cancel_button")
+                ) {
+                    Text("Cancelar")
+                }
+            }
+        )
+    }
 }
 
 @Composable
@@ -1030,6 +1187,9 @@ private fun ChatMessageBubble(
     onNavigateToModels: () -> Unit = {},
     onCopy: () -> Unit,
     onShare: () -> Unit,
+    onOpenDocument: (String, String) -> Unit = { _, _ -> },
+    onSaveDocument: (String, String) -> Unit = { _, _ -> },
+    onShareDocument: (String, String) -> Unit = { _, _ -> },
     onEdit: (() -> Unit)?,
     onRegenerate: (() -> Unit)?
 ) {
@@ -1086,7 +1246,7 @@ private fun ChatMessageBubble(
                             .height(180.dp)
                             .clip(RoundedCornerShape(12.dp))
                     )
-                } else if (message.attachmentType == AttachmentType.DOCUMENT.name && message.attachmentName.isNotBlank()) {
+                } else if (isUser && message.attachmentType == AttachmentType.DOCUMENT.name && message.attachmentName.isNotBlank()) {
                     AssistChip(
                         onClick = {},
                         label = { Text(message.attachmentName, maxLines = 1, overflow = TextOverflow.Ellipsis) },
@@ -1118,6 +1278,18 @@ private fun ChatMessageBubble(
                         MarkdownMessageText(
                             markdown = sanitized,
                             isStreaming = isStreaming
+                        )
+                    }
+                    if (message.attachmentType == AttachmentType.DOCUMENT.name &&
+                        message.attachmentName.isNotBlank() &&
+                        message.attachmentUri.isNotBlank()
+                    ) {
+                        GeneratedDocumentCard(
+                            fileName = message.attachmentName,
+                            filePath = message.attachmentUri,
+                            onOpen = { onOpenDocument(message.attachmentUri, message.attachmentName) },
+                            onSave = { onSaveDocument(message.attachmentUri, message.attachmentName) },
+                            onShare = { onShareDocument(message.attachmentUri, message.attachmentName) }
                         )
                     }
                 }
@@ -1658,6 +1830,15 @@ private fun modelSupportsVision(uiState: ChatUiState): Boolean {
     return hasCloudVision || hasLocalVision
 }
 
+private fun modelSupportsDocument(uiState: ChatUiState): Boolean {
+    val hasLocalText = uiState.engineState.loadedChatModel != null ||
+        uiState.downloadedLocalModels.any { it.supportsCapability(ModelCapability.CHAT) }
+    val hasCloudConfigured = uiState.isOnline && uiState.enabledCloudProviders.any {
+        it.isEnabled && it.hasConfiguredParameters()
+    }
+    return hasLocalText || hasCloudConfigured
+}
+
 private fun cloudProviderSupportsVision(provider: CloudProviderEntity?): Boolean {
     if (provider == null) return false
     val type = runCatching { CloudProviderType.valueOf(provider.type) }
@@ -1669,6 +1850,138 @@ private fun cloudProviderSupportsVision(provider: CloudProviderEntity?): Boolean
         CloudProviderType.GEMINI,
         CloudProviderType.OPENROUTER -> true
         else -> "vision" in modelLower || "vl" in modelLower || "llava" in modelLower || "4o" in modelLower
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun GeneratedDocumentCard(
+    fileName: String,
+    filePath: String,
+    onOpen: () -> Unit,
+    onSave: () -> Unit,
+    onShare: () -> Unit
+) {
+    val file = remember(filePath) { File(filePath) }
+    val sizeText = remember(filePath, fileName) {
+        if (file.exists()) DocumentExportHelper.formatSize(file.length()) else "No disponible"
+    }
+    val formatLabel = remember(fileName) { DocumentExportHelper.formatLabelForFileName(fileName) }
+    val badgeBg = when (formatLabel) {
+        "XLSX", "CSV" -> MaterialTheme.colorScheme.tertiaryContainer
+        "PPTX" -> MaterialTheme.colorScheme.secondaryContainer
+        "HTML", "HTM" -> MaterialTheme.colorScheme.primaryContainer
+        else -> MaterialTheme.colorScheme.surfaceContainerHighest
+    }
+    val badgeFg = when (formatLabel) {
+        "XLSX", "CSV" -> MaterialTheme.colorScheme.onTertiaryContainer
+        "PPTX" -> MaterialTheme.colorScheme.onSecondaryContainer
+        "HTML", "HTM" -> MaterialTheme.colorScheme.onPrimaryContainer
+        else -> MaterialTheme.colorScheme.onSurface
+    }
+
+    Surface(
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerHigh,
+        modifier = Modifier
+            .fillMaxWidth()
+            .border(
+                1.dp,
+                MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f),
+                RoundedCornerShape(16.dp)
+            )
+            .testTag("generated_document_card")
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(12.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(10.dp),
+                    color = badgeBg,
+                    modifier = Modifier.size(width = 52.dp, height = 42.dp)
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = formatLabel.take(4),
+                            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
+                            color = badgeFg
+                        )
+                    }
+                }
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = fileName,
+                        style = MaterialTheme.typography.titleSmall,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    Text(
+                        text = "$sizeText • Archivo listo para descargar",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+            FlowRow(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                FilledTonalButton(
+                    onClick = onOpen,
+                    enabled = file.exists(),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("generated_doc_open_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                        contentDescription = "Abrir archivo",
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Abrir")
+                }
+                FilledTonalButton(
+                    onClick = onSave,
+                    enabled = file.exists(),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("generated_doc_save_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Download,
+                        contentDescription = "Guardar archivo",
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Guardar")
+                }
+                TextButton(
+                    onClick = onShare,
+                    enabled = file.exists(),
+                    modifier = Modifier
+                        .heightIn(min = 48.dp)
+                        .testTag("generated_doc_share_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Share,
+                        contentDescription = "Compartir archivo",
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text("Compartir")
+                }
+            }
+        }
     }
 }
 

@@ -29,10 +29,14 @@ import com.example.engine.ConversationMemoryHelper
 import com.example.engine.CustomInstructionsHelper
 import com.example.engine.DeviceAdvisor
 import com.example.engine.DeviceHardwareProfile
+import com.example.engine.DocumentExportGenerator
+import com.example.engine.DocumentExportHelper
+import com.example.engine.DocumentExportRequest
 import com.example.engine.DownloadProgressState
 import com.example.engine.EtecsaPluginExecutor
 import com.example.engine.HybridModelRouter
 import com.example.engine.HybridRouteDecision
+import com.example.engine.ImagePromptHelper
 import com.example.engine.LoadedEngineState
 import com.example.engine.MediaFileMatch
 import com.example.engine.ParsedDocument
@@ -849,15 +853,36 @@ class ChatViewModel(
         val baseSystemPrompt = overrideSystemPrompt
             ?: session?.systemPrompt?.takeIf { it.isNotBlank() }
             ?: settings.defaultSystemPrompt
+        val previousMessages = history.filterNot { it.id == assistantMsg.id }
+        val lastAssistantMsg = previousMessages.lastOrNull { it.role == MessageRole.ASSISTANT.name }
+        val lastAssistantWasImage = lastAssistantMsg != null && !lastAssistantMsg.generatedImagePath.isNullOrBlank()
+        val lastImagePrompt = ImagePromptHelper.extractLastImagePrompt(previousMessages)
+        val imagePlan = if (imgUri == null && !hasDocument) {
+            ImagePromptHelper.resolve(
+                rawPrompt = promptForModel,
+                explicitModeToggle = wantsImageGen,
+                lastImagePrompt = lastImagePrompt,
+                lastAssistantWasImage = lastAssistantWasImage
+            )
+        } else null
+        val effectiveWantsImageGen = wantsImageGen || imagePlan != null
+        val resolvedImagePrompt = imagePlan?.finalPrompt ?: promptForModel.removePrefix("/imagine ").trim()
+        val isVisionToImageEdit = imgUri != null &&
+            !hasDocument &&
+            ImagePromptHelper.isImageModificationRequest(promptForModel)
+        val exportRequest = if (!effectiveWantsImageGen && !isVisionToImageEdit && imgUri == null) {
+            DocumentExportHelper.detectRequest(promptForModel, hasAttachedDocument = hasDocument)
+        } else null
+
         val isEtecsaChatSession = sessionId == EtecsaPluginExecutor.ETECSA_CHAT_SESSION_ID
         val isBancaChatSession = sessionId == BancaRemotaPluginExecutor.BANCA_CHAT_SESSION_ID
-        val isDevicePluginReq = imgUri == null && !hasDocument && !wantsImageGen &&
+        val isDevicePluginReq = imgUri == null && !hasDocument && !effectiveWantsImageGen && exportRequest == null &&
             container.devicePluginExecutor.isServiceRequest(promptForModel, settings)
-        val isGooglePluginReq = imgUri == null && !hasDocument && !wantsImageGen &&
+        val isGooglePluginReq = imgUri == null && !hasDocument && !effectiveWantsImageGen && exportRequest == null &&
             container.googleWorkspacePluginExecutor.isServiceRequest(promptForModel, settings)
-        val isEtecsaPluginReq = imgUri == null && !hasDocument && !wantsImageGen &&
+        val isEtecsaPluginReq = imgUri == null && !hasDocument && !effectiveWantsImageGen && exportRequest == null &&
             (isEtecsaChatSession || container.etecsaPluginExecutor.isServiceRequest(promptForModel, settings))
-        val isBancaPluginReq = imgUri == null && !hasDocument && !wantsImageGen &&
+        val isBancaPluginReq = imgUri == null && !hasDocument && !effectiveWantsImageGen && exportRequest == null &&
             (isBancaChatSession || container.bancaRemotaPluginExecutor.isServiceRequest(promptForModel, settings))
         val isPluginServiceReq = isDevicePluginReq || isGooglePluginReq || isEtecsaPluginReq || isBancaPluginReq
 
@@ -877,7 +902,19 @@ class ChatViewModel(
         val appStrings = stringsForLanguage(settings.languageCode)
 
         try {
-            val directPlugin = if (imgUri == null && !hasDocument && !wantsImageGen) {
+            if (isVisionToImageEdit && imgUri != null) {
+                runVisionToImageRecreation(
+                    imgUri = imgUri,
+                    userInstruction = promptForModel,
+                    assistantMsg = assistantMsg,
+                    currentUi = currentUi,
+                    settings = settings,
+                    startMs = startMs,
+                    speakReply = speakReply
+                )
+                return
+            }
+            val directPlugin = if (imgUri == null && !hasDocument && !effectiveWantsImageGen && exportRequest == null) {
                 val devRes = container.devicePluginExecutor.tryHandleDirectCommand(promptForModel, settings)
                 when {
                     devRes.handled -> devRes
@@ -964,7 +1001,7 @@ class ChatViewModel(
                         prompt = promptForModel,
                         hasImage = imgUri != null,
                         hasDocument = hasDocument,
-                        wantsImageGen = wantsImageGen,
+                        wantsImageGen = effectiveWantsImageGen,
                         downloadedLocalModels = currentUi.downloadedLocalModels,
                         cloudProviders = currentUi.enabledCloudProviders,
                         loadedChatModelId = loadedChatModelId
@@ -975,7 +1012,7 @@ class ChatViewModel(
                     (decision is HybridRouteDecision.UseCloud || decision is HybridRouteDecision.UseLocal) &&
                     settings.autoWebSearchEnabled &&
                     !isPluginServiceReq &&
-                    !wantsImageGen &&
+                    !effectiveWantsImageGen &&
                     imgUri == null &&
                     !hasDocument &&
                     HybridModelRouter.hasValidatedInternet(context) &&
@@ -999,19 +1036,20 @@ class ChatViewModel(
                 } else {
                     ""
                 }
-                val effectiveLocalSystemPrompt = if (webSearchContext.isNotBlank()) {
-                    "$localSystemPrompt\n\n$webSearchContext"
-                } else {
-                    localSystemPrompt
+                val exportBlock = exportRequest?.systemInstruction.orEmpty()
+                val effectiveLocalSystemPrompt = buildString {
+                    append(localSystemPrompt)
+                    if (webSearchContext.isNotBlank()) append("\n\n").append(webSearchContext)
+                    if (exportBlock.isNotBlank()) append("\n\n").append(exportBlock)
                 }
 
                 when (decision) {
                     is HybridRouteDecision.Unavailable -> {
                         val guidanceText = when {
                             isPluginServiceReq -> decision.reason
+                            decision.missingImageModel || effectiveWantsImageGen -> appStrings.noLocalImageModelMsg
                             decision.needsAnyModels -> appStrings.assistantNeedsModelsMessage
                             decision.cloudConnectionFailed -> appStrings.cloudUnavailableMessage
-                            wantsImageGen -> appStrings.noLocalImageModelMsg
                             else -> appStrings.cloudUnavailableMessage
                         }
                         modelLabel = settings.agentName
@@ -1036,10 +1074,10 @@ class ChatViewModel(
                             sessionTopicSummary = cloudTopicSummary,
                             pluginCapabilitiesBlock = ""
                         )
-                        val effectiveCloudSystemPrompt = if (webSearchContext.isNotBlank()) {
-                            "$cloudSystemPrompt\n\n$webSearchContext"
-                        } else {
-                            cloudSystemPrompt
+                        val effectiveCloudSystemPrompt = buildString {
+                            append(cloudSystemPrompt)
+                            if (webSearchContext.isNotBlank()) append("\n\n").append(webSearchContext)
+                            if (exportBlock.isNotBlank()) append("\n\n").append(exportBlock)
                         }
 
                         var cloudSucceeded = false
@@ -1054,15 +1092,24 @@ class ChatViewModel(
                                     attachedImageUri = imgUri,
                                     settings = settings
                                 )
-                                collectAndPersistStream(
+                                val cloudReply = collectAndPersistStream(
                                     tokenFlow = cloudFlow,
                                     assistantMsg = assistantMsg.copy(modelLabel = candidateLabel),
                                     startMs = startMs,
-                                    speakReply = speakReply,
+                                    speakReply = speakReply && exportRequest == null,
                                     allowPluginExecution = false,
                                     userPromptForLog = promptForModel
                                 )
                                 modelLabel = candidateLabel
+                                if (exportRequest != null) {
+                                    attachGeneratedDocument(
+                                        exportRequest = exportRequest,
+                                        rawReply = cloudReply,
+                                        assistantMsg = assistantMsg.copy(modelLabel = candidateLabel),
+                                        startMs = startMs,
+                                        speakReply = speakReply
+                                    )
+                                }
                                 cloudSucceeded = true
                                 break
                             } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -1078,7 +1125,7 @@ class ChatViewModel(
                                 modelLabel = fallbackLocal.name
                                 chatDao.upsertMessage(assistantMsg.copy(modelLabel = modelLabel))
                                 try {
-                                    executeLocalModelInference(
+                                    val fallbackReply = executeLocalModelInference(
                                         model = fallbackLocal,
                                         session = session,
                                         prompt = promptForModel,
@@ -1088,9 +1135,18 @@ class ChatViewModel(
                                         assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
                                         settings = settings,
                                         startMs = startMs,
-                                        speakReply = speakReply,
+                                        speakReply = speakReply && exportRequest == null,
                                         allowPluginExecution = isPluginServiceReq
                                     )
+                                    if (exportRequest != null) {
+                                        attachGeneratedDocument(
+                                            exportRequest = exportRequest,
+                                            rawReply = fallbackReply,
+                                            assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
+                                            startMs = startMs,
+                                            speakReply = speakReply
+                                        )
+                                    }
                                 } catch (ce: kotlinx.coroutines.CancellationException) {
                                     throw ce
                                 } catch (_: Exception) {
@@ -1105,7 +1161,7 @@ class ChatViewModel(
                     }
                     is HybridRouteDecision.UseLocal -> {
                         val canEscalateLocally = !isPluginServiceReq &&
-                            !wantsImageGen &&
+                            !effectiveWantsImageGen &&
                             imgUri == null
                         val devProfile = if (canEscalateLocally) {
                             runCatching { com.example.engine.DeviceAdvisor.inspect(context) }.getOrNull()
@@ -1134,8 +1190,18 @@ class ChatViewModel(
                             "Claro, estoy buscando mayor información para darte una respuesta más detallada..."
 
                         val initialModel = if (wantsMoreContext && largerModel != null) largerModel else decision.model
+                        val isImageTask = decision.intent == com.example.engine.PromptIntent.IMAGE_GENERATION ||
+                            initialModel.capability == ModelCapability.IMAGE.name
+                        val promptForLocalExecution = if (isImageTask) resolvedImagePrompt else promptForModel
                         modelLabel = initialModel.name
-                        if (wantsMoreContext && largerModel != null) {
+                        if (isImageTask) {
+                            chatDao.upsertMessage(
+                                assistantMsg.copy(
+                                    content = "Generando imagen para: **$promptForLocalExecution**...",
+                                    modelLabel = modelLabel
+                                )
+                            )
+                        } else if (wantsMoreContext && largerModel != null) {
                             chatDao.upsertMessage(
                                 assistantMsg.copy(
                                     content = escalationStatusText,
@@ -1150,7 +1216,7 @@ class ChatViewModel(
                             val firstReply = executeLocalModelInference(
                                 model = initialModel,
                                 session = session,
-                                prompt = promptForModel,
+                                prompt = promptForLocalExecution,
                                 imgUri = imgUri,
                                 systemPrompt = effectiveLocalSystemPrompt,
                                 history = history,
@@ -1161,7 +1227,7 @@ class ChatViewModel(
                                 suppressTts = canEscalateAfterFirstReply,
                                 allowPluginExecution = isPluginServiceReq
                             )
-                            if (canEscalateAfterFirstReply &&
+                            val finalLocalReply = if (canEscalateAfterFirstReply &&
                                 largerModel != null &&
                                 HybridModelRouter.indicatesInsufficientContext(firstReply)
                             ) {
@@ -1183,8 +1249,8 @@ class ChatViewModel(
                                         assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
                                         settings = settings,
                                         startMs = startMs,
-                                        speakReply = speakReply,
-                                        suppressTts = false,
+                                        speakReply = speakReply && exportRequest == null,
+                                        suppressTts = exportRequest != null,
                                         allowPluginExecution = false
                                     )
                                 } catch (ce: kotlinx.coroutines.CancellationException) {
@@ -1199,12 +1265,25 @@ class ChatViewModel(
                                             latencyMs = System.currentTimeMillis() - startMs
                                         )
                                     )
-                                    if (speakReply) {
+                                    if (speakReply && exportRequest == null) {
                                         container.agentManager.speakAssistantReply(firstReply, forceSpeak = true)
                                     }
+                                    firstReply
                                 }
-                            } else if (canEscalateAfterFirstReply && speakReply && firstReply.isNotBlank()) {
-                                container.agentManager.speakAssistantReply(firstReply, forceSpeak = true)
+                            } else {
+                                if (canEscalateAfterFirstReply && speakReply && exportRequest == null && firstReply.isNotBlank()) {
+                                    container.agentManager.speakAssistantReply(firstReply, forceSpeak = true)
+                                }
+                                firstReply
+                            }
+                            if (exportRequest != null && finalLocalReply.isNotBlank()) {
+                                attachGeneratedDocument(
+                                    exportRequest = exportRequest,
+                                    rawReply = finalLocalReply,
+                                    assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
+                                    startMs = startMs,
+                                    speakReply = speakReply
+                                )
                             }
                         } catch (ce: kotlinx.coroutines.CancellationException) {
                             throw ce
@@ -1289,6 +1368,232 @@ class ChatViewModel(
         }
     }
 
+    private suspend fun attachGeneratedDocument(
+        exportRequest: DocumentExportRequest,
+        rawReply: String,
+        assistantMsg: ChatMessageEntity,
+        startMs: Long,
+        speakReply: Boolean
+    ) {
+        val cleanedReply = ToolTagSanitizer.strip(rawReply).trim()
+        if (cleanedReply.isBlank()) return
+        val generated = kotlinx.coroutines.withContext(Dispatchers.IO) {
+            DocumentExportGenerator(context).generate(exportRequest, cleanedReply)
+        }
+        val summary = DocumentExportHelper.buildSummaryReply(exportRequest, generated.fileName, cleanedReply)
+        val elapsed = System.currentTimeMillis() - startMs
+        chatDao.upsertMessage(
+            assistantMsg.copy(
+                content = summary,
+                attachmentType = AttachmentType.DOCUMENT.name,
+                attachmentName = generated.fileName,
+                attachmentUri = generated.file.absolutePath,
+                latencyMs = elapsed,
+                isError = false
+            )
+        )
+        if (speakReply) {
+            container.agentManager.speakAssistantReply(
+                "Listo, generé el archivo ${generated.fileName}.",
+                forceSpeak = true
+            )
+        }
+    }
+
+    private suspend fun runVisionToImageRecreation(
+        imgUri: Uri,
+        userInstruction: String,
+        assistantMsg: ChatMessageEntity,
+        currentUi: ChatUiState,
+        settings: AppSettings,
+        startMs: Long,
+        speakReply: Boolean
+    ) {
+        val appStrings = stringsForLanguage(settings.languageCode)
+        val imageModel = currentUi.downloadedLocalModels.firstOrNull {
+            it.isDownloaded &&
+                it.capability == ModelCapability.IMAGE.name &&
+                it.filePath.isNotBlank() &&
+                File(it.filePath).exists()
+        }
+        if (imageModel == null) {
+            val msg = "Para recrear o modificar una imagen necesitas descargar un modelo local de **Imagen** en **Modelos → Catálogo**.\n\n(Por ahora, sin modelo de imagen solo puedo analizar la foto con texto.)"
+            chatDao.upsertMessage(
+                assistantMsg.copy(
+                    content = msg,
+                    modelLabel = settings.agentName,
+                    isError = false,
+                    latencyMs = System.currentTimeMillis() - startMs
+                )
+            )
+            if (speakReply || settings.agentEnabled) {
+                container.agentManager.speakAssistantReply(msg, forceSpeak = true)
+            }
+            return
+        }
+
+        val visionDecision = HybridModelRouter.route(
+            context = context,
+            prompt = userInstruction,
+            hasImage = true,
+            hasDocument = false,
+            wantsImageGen = false,
+            downloadedLocalModels = currentUi.downloadedLocalModels,
+            cloudProviders = currentUi.enabledCloudProviders,
+            loadedChatModelId = container.localInferenceEngine.state.value.loadedChatModel?.id
+        )
+        if (visionDecision is HybridRouteDecision.Unavailable) {
+            chatDao.upsertMessage(
+                assistantMsg.copy(
+                    content = appStrings.visionUnsupportedHint,
+                    modelLabel = settings.agentName,
+                    isError = false,
+                    latencyMs = System.currentTimeMillis() - startMs
+                )
+            )
+            return
+        }
+
+        chatDao.upsertMessage(
+            assistantMsg.copy(
+                content = "Analizando tu foto para aplicar los cambios...",
+                modelLabel = settings.agentName
+            )
+        )
+
+        val visionPrompt = ImagePromptHelper.buildVisionEditPrompt(userInstruction)
+        var visionLabel = ""
+        var combinedPrompt = ""
+
+        when (visionDecision) {
+            is HybridRouteDecision.UseCloud -> {
+                val visionMsg = listOf(
+                    ChatMessageEntity(
+                        id = "vision_edit_tmp",
+                        sessionId = assistantMsg.sessionId,
+                        role = MessageRole.USER.name,
+                        content = visionPrompt,
+                        attachmentType = AttachmentType.IMAGE.name,
+                        attachmentUri = imgUri.toString()
+                    )
+                )
+                for ((candidateProvider, candidateModelId) in visionDecision.candidates) {
+                    val chosenProvider = candidateProvider.copy(selectedModel = candidateModelId)
+                    try {
+                        val sb = StringBuilder()
+                        container.cloudInferenceService.streamChat(
+                            provider = chosenProvider,
+                            history = visionMsg,
+                            systemPrompt = "You are a precise visual prompt engineer. Describe the attached image applying the requested change, outputting only the final image generation prompt.",
+                            attachedImageUri = imgUri,
+                            settings = settings
+                        ).collect { delta -> sb.append(delta) }
+                        val cleaned = ToolTagSanitizer.strip(sb.toString()).replace("```", "").trim()
+                        if (cleaned.isNotBlank()) {
+                            combinedPrompt = cleaned
+                            visionLabel = "${chosenProvider.displayName} • $candidateModelId"
+                            break
+                        }
+                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                        throw ce
+                    } catch (_: Exception) {
+                        // Try next candidate or local vision fallback
+                    }
+                }
+                if (combinedPrompt.isBlank()) {
+                    val fallbackVision = visionDecision.fallbackLocalModel
+                        ?.takeIf { it.supportsCapability(ModelCapability.VISION) }
+                    if (fallbackVision != null) {
+                        if (container.localInferenceEngine.state.value.loadedVisionModel?.id != fallbackVision.id) {
+                            container.localInferenceEngine.loadModel(
+                                fallbackVision,
+                                settings,
+                                forceCapability = ModelCapability.VISION
+                            ).getOrThrow()
+                        }
+                        combinedPrompt = ToolTagSanitizer.strip(
+                            container.localInferenceEngine.analyzeImageLocally(imgUri, visionPrompt).getOrThrow()
+                        ).trim()
+                        visionLabel = fallbackVision.name
+                    }
+                }
+            }
+            is HybridRouteDecision.UseLocal -> {
+                val localVision = visionDecision.model
+                if (!localVision.supportsCapability(ModelCapability.VISION)) {
+                    chatDao.upsertMessage(
+                        assistantMsg.copy(
+                            content = appStrings.visionUnsupportedHint,
+                            modelLabel = settings.agentName,
+                            isError = false,
+                            latencyMs = System.currentTimeMillis() - startMs
+                        )
+                    )
+                    return
+                }
+                if (container.localInferenceEngine.state.value.loadedVisionModel?.id != localVision.id) {
+                    container.localInferenceEngine.loadModel(
+                        localVision,
+                        settings,
+                        forceCapability = ModelCapability.VISION
+                    ).getOrThrow()
+                }
+                combinedPrompt = ToolTagSanitizer.strip(
+                    container.localInferenceEngine.analyzeImageLocally(imgUri, visionPrompt).getOrThrow()
+                ).trim()
+                visionLabel = localVision.name
+            }
+            is HybridRouteDecision.Unavailable -> return
+        }
+
+        if (combinedPrompt.isBlank()) {
+            chatDao.upsertMessage(
+                assistantMsg.copy(
+                    content = "No pude analizar la foto con el modelo de visión actual. Verifica tu conexión o el modelo de visión descargado.",
+                    modelLabel = settings.agentName,
+                    isError = true,
+                    latencyMs = System.currentTimeMillis() - startMs
+                )
+            )
+            return
+        }
+
+        val chainLabel = if (visionLabel.isNotBlank()) "$visionLabel → ${imageModel.name}" else imageModel.name
+        chatDao.upsertMessage(
+            assistantMsg.copy(
+                content = "Recreando la imagen con tus cambios: **$userInstruction**...",
+                modelLabel = chainLabel
+            )
+        )
+
+        if (container.localInferenceEngine.state.value.loadedImageModel?.id != imageModel.id) {
+            container.localInferenceEngine.loadModel(
+                imageModel,
+                settings,
+                forceCapability = ModelCapability.IMAGE
+            ).getOrThrow()
+        }
+
+        val outputPath = container.localInferenceEngine.generateImageLocally(combinedPrompt).getOrThrow()
+        val elapsed = System.currentTimeMillis() - startMs
+        val finalText = "Imagen recreada a partir de tu foto para: **$userInstruction**\n\n_Nota: es una recreación generada desde el análisis visual de tu foto (no edición píxel a píxel)._"
+        chatDao.upsertMessage(
+            assistantMsg.copy(
+                content = finalText,
+                generatedImagePath = outputPath,
+                modelLabel = chainLabel,
+                latencyMs = elapsed,
+                isError = false
+            )
+        )
+        if (speakReply) {
+            container.agentManager.speakAssistantReply(
+                "Listo, recreé la imagen a partir de tu foto.",
+                forceSpeak = true
+            )
+        }
+    }
+
     private suspend fun executeLocalModelInference(
         model: LocalModelEntity,
         session: ChatSessionEntity?,
@@ -1327,7 +1632,7 @@ class ChatViewModel(
                 val imgPrompt = prompt.removePrefix("/imagine ").trim()
                 val path = container.localInferenceEngine.generateImageLocally(imgPrompt).getOrThrow()
                 val elapsed = System.currentTimeMillis() - startMs
-                val txt = "Generated local image for: **$imgPrompt**"
+                val txt = "Imagen generada para: **$imgPrompt**"
                 chatDao.upsertMessage(
                     assistantMsg.copy(
                         content = txt,

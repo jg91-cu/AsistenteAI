@@ -93,6 +93,15 @@ abstract class AsistenteAiDatabase : RoomDatabase() {
                             "UPDATE local_models SET capability = 'VOICE', name = 'Reconocimiento de Voz Small Offline', " +
                                 "quantization = 'INT8 + VAD' WHERE id = 'sherpa_whisper_small'"
                         )
+                        sqliteDb.execSQL(
+                            "UPDATE local_models SET downloadUrl = 'https://huggingface.co/FraserB-dev/sdxl-turbo-gguf/resolve/main/sdxl_turbo-q4_0.gguf' " +
+                                "WHERE id = 'sdxl_turbo_q4' AND downloadUrl LIKE '%sdxl_turbo-f16-q4_0.gguf%'"
+                        )
+                        sqliteDb.execSQL(
+                            "UPDATE local_models SET downloadUrl = 'https://huggingface.co/samoudi/sd-turbo-gguf/resolve/main/sd_turbo_q4_0.gguf', " +
+                                "sizeBytes = 1850000000 " +
+                                "WHERE id = 'sd_turbo_q4' AND downloadUrl LIKE '%leejet/SD-Turbo-gguf%'"
+                        )
                     }
                 })
                 .build()
@@ -499,11 +508,11 @@ object CatalogDefaults {
             family = "Image",
             capability = ModelCapability.IMAGE.name,
             runtimeEngine = "stable-diffusion.cpp",
-            sizeBytes = 1_450_000_000L,
+            sizeBytes = 1_850_000_000L,
             quantization = "Q4_0",
             parameterBillions = 1.0f,
             contextLimit = 512,
-            downloadUrl = "https://huggingface.co/leejet/SD-Turbo-gguf/resolve/main/sd-turbo-q4_0.gguf",
+            downloadUrl = "https://huggingface.co/samoudi/sd-turbo-gguf/resolve/main/sd_turbo_q4_0.gguf",
             description = "Fast on-device text-to-image generation in 1-4 steps via stable-diffusion.cpp.",
             recommendedMinRamGb = 4,
             isRecommended = true
@@ -548,7 +557,7 @@ object CatalogDefaults {
             quantization = "Q4_0",
             parameterBillions = 2.6f,
             contextLimit = 512,
-            downloadUrl = "https://huggingface.co/FraserB-dev/sdxl-turbo-gguf/resolve/main/sdxl_turbo-f16-q4_0.gguf",
+            downloadUrl = "https://huggingface.co/FraserB-dev/sdxl-turbo-gguf/resolve/main/sdxl_turbo-q4_0.gguf",
             description = "High-resolution SDXL-Turbo offline image generator for 8GB+ RAM phones.",
             recommendedMinRamGb = 8,
             isRecommended = false
