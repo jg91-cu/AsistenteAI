@@ -1,0 +1,478 @@
+package com.example.engine
+
+import android.content.Context
+import android.net.Uri
+import android.util.Base64
+import com.example.data.local.ChatMessageEntity
+import com.example.data.local.CloudProviderEntity
+import com.example.data.local.CloudProviderType
+import com.example.data.local.MessageRole
+import com.example.data.prefs.AppSettings
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+class CloudInferenceService(
+    private val context: Context,
+    private val okHttpClient: OkHttpClient,
+    private val keyPoolStore: CloudApiKeyPoolStore
+) {
+    private val json = Json { ignoreUnknownKeys = true }
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    suspend fun testConnection(provider: CloudProviderEntity): Result<String> =
+        testSingleKey(provider, null).map { it.message }
+
+    suspend fun testSingleKey(
+        provider: CloudProviderEntity,
+        apiKeyOverride: String? = null
+    ): Result<CloudConnectionTestResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val start = System.currentTimeMillis()
+            val type = runCatching { CloudProviderType.valueOf(provider.type) }
+                .getOrDefault(CloudProviderType.CUSTOM)
+            val cleanBase = provider.baseUrl.trimEnd('/')
+            val effectiveKey = (apiKeyOverride ?: provider.apiKey).trim()
+
+            val requestBuilder = Request.Builder()
+            when (type) {
+                CloudProviderType.GEMINI -> {
+                    if (effectiveKey.isBlank()) error("API key is required for Gemini.")
+                    requestBuilder.url("$cleanBase/models?key=$effectiveKey")
+                }
+                CloudProviderType.ANTHROPIC -> {
+                    if (effectiveKey.isBlank()) error("API key is required for Anthropic.")
+                    requestBuilder.url("$cleanBase/models")
+                        .addHeader("x-api-key", effectiveKey)
+                        .addHeader("anthropic-version", "2023-06-01")
+                }
+                else -> {
+                    requestBuilder.url("$cleanBase/models")
+                    if (effectiveKey.isNotBlank()) {
+                        requestBuilder.addHeader("Authorization", "Bearer $effectiveKey")
+                    }
+                }
+            }
+
+            okHttpClient.newCall(requestBuilder.get().build()).execute().use { resp ->
+                val elapsed = System.currentTimeMillis() - start
+                val rawBody = resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    val errSnippet = rawBody.take(220)
+                    error("HTTP ${resp.code}: ${errSnippet.ifBlank { resp.message }}")
+                }
+                val discovered = parseModelsList(type, rawBody)
+                val rankedBest = if (discovered.isNotEmpty()) {
+                    CloudKeyRotationHelper.rankModelsForProvider(type, discovered, needsVision = false).firstOrNull()
+                } else null
+                val modelShown = if (keyPoolStore.getConfig(provider.id).autoSelectModel && !rankedBest.isNullOrBlank()) {
+                    rankedBest
+                } else {
+                    provider.selectedModel
+                }
+                val suffix = if (discovered.isNotEmpty()) " (${discovered.size} modelos)" else ""
+                CloudConnectionTestResult(
+                    message = "Connected (${elapsed} ms) • $modelShown$suffix",
+                    elapsedMs = elapsed,
+                    discoveredModels = discovered
+                )
+            }
+        }
+    }
+
+    private fun parseModelsList(type: CloudProviderType, body: String): List<String> {
+        if (body.isBlank()) return emptyList()
+        val root = runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull() ?: return emptyList()
+        return when (type) {
+            CloudProviderType.GEMINI -> {
+                val modelsArr = root["models"]?.jsonArray ?: return emptyList()
+                modelsArr.mapNotNull { el ->
+                    val obj = runCatching { el.jsonObject }.getOrNull() ?: return@mapNotNull null
+                    val name = obj["name"]?.jsonPrimitive?.contentOrNull?.removePrefix("models/")?.trim()
+                        ?: return@mapNotNull null
+                    val methods = obj["supportedGenerationMethods"]?.jsonArray
+                        ?.mapNotNull { it.jsonPrimitive.contentOrNull }
+                    if (methods != null && methods.none { it == "generateContent" || it == "streamGenerateContent" }) {
+                        return@mapNotNull null
+                    }
+                    name.takeIf { it.isNotEmpty() }
+                }.distinct()
+            }
+            else -> {
+                val dataArr = root["data"]?.jsonArray ?: return emptyList()
+                dataArr.mapNotNull { el ->
+                    val obj = runCatching { el.jsonObject }.getOrNull() ?: return@mapNotNull null
+                    obj["id"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                }.distinct()
+            }
+        }
+    }
+
+    fun streamChat(
+        provider: CloudProviderEntity,
+        history: List<ChatMessageEntity>,
+        systemPrompt: String,
+        attachedImageUri: Uri?,
+        settings: AppSettings
+    ): Flow<String> = flow {
+        val type = runCatching { CloudProviderType.valueOf(provider.type) }
+            .getOrDefault(CloudProviderType.CUSTOM)
+        val requiresApiKey = type !in setOf(
+            CloudProviderType.OLLAMA,
+            CloudProviderType.LM_STUDIO,
+            CloudProviderType.CUSTOM
+        )
+
+        val now = System.currentTimeMillis()
+        keyPoolStore.clearExpiredCooldowns(now)
+        val poolConfig = keyPoolStore.getConfig(provider.id)
+
+        val candidateKeys = buildList {
+            addAll(CloudKeyRotationHelper.buildOrderedKeys(provider.apiKey, poolConfig, now))
+            if (isEmpty() && !requiresApiKey && !CloudKeyRotationHelper.hasAnyConfiguredKey(provider.apiKey, poolConfig)) {
+                add(
+                    ResolvedApiKey(
+                        id = CloudKeyRotationHelper.PRIMARY_KEY_ID,
+                        apiKey = "",
+                        label = "Local",
+                        isPrimary = true
+                    )
+                )
+            }
+        }
+
+        if (candidateKeys.isEmpty()) {
+            val resetMs = CloudKeyRotationHelper.earliestResetTimeMs(poolConfig, now)
+            if (resetMs != null) {
+                val fmt = SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(resetMs))
+                error("Todas las API keys de ${provider.displayName} alcanzaron su límite diario. Se reactivarán mañana ($fmt) o puedes reactivarlas en Configuración.")
+            } else {
+                error("API key is required for ${provider.displayName}.")
+            }
+        }
+
+        val imageBase64 = attachedImageUri?.let { encodeImageToBase64(it) }
+        val knownModels = (
+            provider.availableModelsCsv.split(',') + listOf(provider.selectedModel)
+            ).map { it.trim() }.filter { it.isNotEmpty() }.distinct()
+
+        val candidateModels = if (poolConfig.autoSelectModel) {
+            CloudKeyRotationHelper.rankModelsForProvider(
+                type = type,
+                candidates = knownModels,
+                needsVision = imageBase64 != null
+            ).ifEmpty { listOf(provider.selectedModel) }
+        } else {
+            listOf(provider.selectedModel)
+        }
+
+        var lastError: Throwable? = null
+        for (resolvedKey in candidateKeys) {
+            var rotatedToNextKey = false
+            for ((modelIdx, modelId) in candidateModels.withIndex()) {
+                val request = when (type) {
+                    CloudProviderType.ANTHROPIC -> buildAnthropicRequest(
+                        provider, resolvedKey.apiKey, modelId, history, systemPrompt, imageBase64, settings
+                    )
+                    CloudProviderType.GEMINI -> buildGeminiRequest(
+                        provider, resolvedKey.apiKey, modelId, history, systemPrompt, imageBase64, settings
+                    )
+                    else -> buildOpenAiCompatibleRequest(
+                        provider, resolvedKey.apiKey, modelId, history, systemPrompt, imageBase64, settings
+                    )
+                }
+
+                var emittedAny = false
+                var shouldContinueModel = false
+                var shouldBreakToNextKey = false
+
+                okHttpClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        val err = response.body?.string()?.take(350) ?: response.message
+                        val ex = IllegalStateException("API Error (${response.code}): $err")
+                        lastError = ex
+
+                        if (resolvedKey.apiKey.isNotBlank() &&
+                            CloudKeyRotationHelper.isQuotaExhaustedError(response.code, err)
+                        ) {
+                            keyPoolStore.markKeyExhausted(
+                                providerId = provider.id,
+                                keyValue = resolvedKey.apiKey,
+                                primaryKey = provider.apiKey,
+                                untilMs = CloudKeyRotationHelper.nextLocalMidnightMs()
+                            )
+                            shouldBreakToNextKey = true
+                        } else if (poolConfig.autoSelectModel &&
+                            modelIdx < candidateModels.lastIndex &&
+                            CloudKeyRotationHelper.isModelUnavailableError(response.code, err)
+                        ) {
+                            shouldContinueModel = true
+                        } else {
+                            throw ex
+                        }
+                    } else {
+                        val source = response.body?.source() ?: error("Empty streaming body")
+                        while (currentCoroutineContext().isActive && !source.exhausted()) {
+                            val line = source.readUtf8Line() ?: break
+                            if (line.isBlank() || !line.startsWith("data:")) continue
+                            val payload = line.removePrefix("data:").trim()
+                            if (payload == "[DONE]") break
+
+                            val chunkText = extractDelta(type, payload)
+                            if (!chunkText.isNullOrEmpty()) {
+                                emittedAny = true
+                                emit(chunkText)
+                            }
+                        }
+                    }
+                }
+
+                if (shouldBreakToNextKey) {
+                    rotatedToNextKey = true
+                    break
+                }
+                if (shouldContinueModel) {
+                    continue
+                }
+                if (emittedAny || lastError == null) {
+                    return@flow
+                }
+            }
+            if (!rotatedToNextKey && lastError != null) {
+                throw lastError
+            }
+        }
+
+        throw (lastError ?: IllegalStateException(
+            "Todas las API keys de ${provider.displayName} alcanzaron su límite diario hasta mañana."
+        ))
+    }.flowOn(Dispatchers.IO)
+
+    private fun buildOpenAiCompatibleRequest(
+        provider: CloudProviderEntity,
+        apiKey: String,
+        modelId: String,
+        history: List<ChatMessageEntity>,
+        systemPrompt: String,
+        imageBase64: Pair<String, String>?,
+        settings: AppSettings
+    ): Request {
+        val cleanBase = provider.baseUrl.trimEnd('/')
+        val messagesArray = buildJsonArray {
+            if (systemPrompt.isNotBlank()) {
+                add(buildJsonObject {
+                    put("role", "system")
+                    put("content", systemPrompt)
+                })
+            }
+            history.forEachIndexed { idx, msg ->
+                val role = if (msg.role == MessageRole.USER.name) "user" else "assistant"
+                val isLastUser = idx == history.lastIndex && role == "user" && imageBase64 != null
+                if (isLastUser && imageBase64 != null) {
+                    add(buildJsonObject {
+                        put("role", role)
+                        put("content", buildJsonArray {
+                            add(buildJsonObject {
+                                put("type", "text")
+                                put("text", msg.content)
+                            })
+                            add(buildJsonObject {
+                                put("type", "image_url")
+                                put("image_url", buildJsonObject {
+                                    put("url", "data:${imageBase64.first};base64,${imageBase64.second}")
+                                })
+                            })
+                        })
+                    })
+                } else {
+                    add(buildJsonObject {
+                        put("role", role)
+                        put("content", msg.content)
+                    })
+                }
+            }
+        }
+
+        val bodyJson = buildJsonObject {
+            put("model", modelId)
+            put("messages", messagesArray)
+            put("stream", true)
+            put("temperature", settings.temperature.toDouble())
+            put("top_p", settings.topP.toDouble())
+            put("max_tokens", settings.maxTokens)
+        }.toString()
+
+        val builder = Request.Builder()
+            .url("$cleanBase/chat/completions")
+            .post(bodyJson.toRequestBody(jsonMediaType))
+        if (apiKey.isNotBlank()) {
+            builder.addHeader("Authorization", "Bearer $apiKey")
+        }
+        return builder.build()
+    }
+
+    private fun buildAnthropicRequest(
+        provider: CloudProviderEntity,
+        apiKey: String,
+        modelId: String,
+        history: List<ChatMessageEntity>,
+        systemPrompt: String,
+        imageBase64: Pair<String, String>?,
+        settings: AppSettings
+    ): Request {
+        val cleanBase = provider.baseUrl.trimEnd('/')
+        val messagesArray = buildJsonArray {
+            history.forEachIndexed { idx, msg ->
+                val role = if (msg.role == MessageRole.USER.name) "user" else "assistant"
+                val isLastUser = idx == history.lastIndex && role == "user" && imageBase64 != null
+                if (isLastUser && imageBase64 != null) {
+                    add(buildJsonObject {
+                        put("role", role)
+                        put("content", buildJsonArray {
+                            add(buildJsonObject {
+                                put("type", "image")
+                                put("source", buildJsonObject {
+                                    put("type", "base64")
+                                    put("media_type", imageBase64.first)
+                                    put("data", imageBase64.second)
+                                })
+                            })
+                            add(buildJsonObject {
+                                put("type", "text")
+                                put("text", msg.content)
+                            })
+                        })
+                    })
+                } else {
+                    add(buildJsonObject {
+                        put("role", role)
+                        put("content", msg.content)
+                    })
+                }
+            }
+        }
+
+        val bodyJson = buildJsonObject {
+            put("model", modelId)
+            if (systemPrompt.isNotBlank()) put("system", systemPrompt)
+            put("messages", messagesArray)
+            put("max_tokens", settings.maxTokens)
+            put("temperature", settings.temperature.toDouble())
+            put("stream", true)
+        }.toString()
+
+        return Request.Builder()
+            .url("$cleanBase/messages")
+            .addHeader("x-api-key", apiKey)
+            .addHeader("anthropic-version", "2023-06-01")
+            .post(bodyJson.toRequestBody(jsonMediaType))
+            .build()
+    }
+
+    private fun buildGeminiRequest(
+        provider: CloudProviderEntity,
+        apiKey: String,
+        modelId: String,
+        history: List<ChatMessageEntity>,
+        systemPrompt: String,
+        imageBase64: Pair<String, String>?,
+        settings: AppSettings
+    ): Request {
+        val cleanBase = provider.baseUrl.trimEnd('/')
+        val contentsArray = buildJsonArray {
+            history.forEachIndexed { idx, msg ->
+                val role = if (msg.role == MessageRole.USER.name) "user" else "model"
+                val isLastUser = idx == history.lastIndex && role == "user" && imageBase64 != null
+                add(buildJsonObject {
+                    put("role", role)
+                    put("parts", buildJsonArray {
+                        if (isLastUser && imageBase64 != null) {
+                            add(buildJsonObject {
+                                put("inlineData", buildJsonObject {
+                                    put("mimeType", imageBase64.first)
+                                    put("data", imageBase64.second)
+                                })
+                            })
+                        }
+                        add(buildJsonObject {
+                            put("text", msg.content)
+                        })
+                    })
+                })
+            }
+        }
+
+        val bodyJson = buildJsonObject {
+            if (systemPrompt.isNotBlank()) {
+                put("systemInstruction", buildJsonObject {
+                    put("parts", buildJsonArray {
+                        add(buildJsonObject { put("text", systemPrompt) })
+                    })
+                })
+            }
+            put("contents", contentsArray)
+            put("generationConfig", buildJsonObject {
+                put("temperature", settings.temperature.toDouble())
+                put("topP", settings.topP.toDouble())
+                put("topK", settings.topK)
+                put("maxOutputTokens", settings.maxTokens)
+            })
+        }.toString()
+
+        return Request.Builder()
+            .url("$cleanBase/models/$modelId:streamGenerateContent?alt=sse&key=$apiKey")
+            .post(bodyJson.toRequestBody(jsonMediaType))
+            .build()
+    }
+
+    private fun extractDelta(type: CloudProviderType, payload: String): String? {
+        val root = runCatching { json.parseToJsonElement(payload).jsonObject }.getOrNull() ?: return null
+        return when (type) {
+            CloudProviderType.ANTHROPIC -> {
+                val eventType = root["type"]?.jsonPrimitive?.contentOrNull
+                if (eventType == "content_block_delta") {
+                    root["delta"]?.jsonObject?.get("text")?.jsonPrimitive?.contentOrNull
+                } else null
+            }
+            CloudProviderType.GEMINI -> {
+                val candidates = root["candidates"]?.jsonArray ?: return null
+                val first = candidates.firstOrNull()?.jsonObject ?: return null
+                val parts = first["content"]?.jsonObject?.get("parts")?.jsonArray ?: return null
+                parts.mapNotNull { it.jsonObject["text"]?.jsonPrimitive?.contentOrNull }.joinToString("")
+            }
+            else -> {
+                val choices = root["choices"]?.jsonArray ?: return null
+                val first = choices.firstOrNull()?.jsonObject ?: return null
+                first["delta"]?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
+                    ?: first["message"]?.jsonObject?.get("content")?.jsonPrimitive?.contentOrNull
+            }
+        }
+    }
+
+    private fun encodeImageToBase64(uri: Uri): Pair<String, String>? {
+        return runCatching {
+            val mime = context.contentResolver.getType(uri) ?: "image/jpeg"
+            val bytes = context.contentResolver.openInputStream(uri)?.use { it.readBytes() } ?: return null
+            mime to Base64.encodeToString(bytes, Base64.NO_WRAP)
+        }.getOrNull()
+    }
+}

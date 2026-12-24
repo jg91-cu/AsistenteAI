@@ -1,0 +1,39 @@
+pluginManagement {
+  repositories {
+    google {
+      content {
+        includeGroupByRegex("com\\.android.*")
+        includeGroupByRegex("com\\.google.*")
+        includeGroupByRegex("androidx.*")
+      }
+    }
+    mavenCentral()
+    gradlePluginPortal()
+  }
+}
+
+plugins { id("org.gradle.toolchains.foojay-resolver-convention") version "1.0.0" }
+
+dependencyResolutionManagement {
+  repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+  repositories {
+    google()
+    mavenCentral()
+    ivy {
+      url = uri("https://huggingface.co/csukuangfj2/sherpa-onnx-libs/resolve/main/android/aar")
+      patternLayout {
+        artifact("[module]-[revision].[ext]")
+      }
+      metadataSources {
+        artifact()
+      }
+      content {
+        includeGroup("com.k2fsa.sherpa.onnx")
+      }
+    }
+  }
+}
+
+rootProject.name = "AsistenteAI"
+
+include(":app")

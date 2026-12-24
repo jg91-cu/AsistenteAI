@@ -1,0 +1,379 @@
+package com.example.engine
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import com.example.data.local.CloudProviderEntity
+import com.example.data.local.CloudProviderType
+import com.example.data.local.LocalModelEntity
+import com.example.data.local.ModelCapability
+import java.io.File
+
+enum class PromptIntent {
+    IMAGE_GENERATION,
+    VISION,
+    CODING_AND_MATH,
+    DOCUMENT_LONG_CONTEXT,
+    QUICK_CHAT,
+    GENERAL_REASONING
+}
+
+sealed interface HybridRouteDecision {
+    data class UseCloud(
+        val candidates: List<Pair<CloudProviderEntity, String>>,
+        val intent: PromptIntent,
+        val fallbackLocalModel: LocalModelEntity?
+    ) : HybridRouteDecision {
+        val provider: CloudProviderEntity get() = candidates.first().first
+        val modelId: String get() = candidates.first().second
+    }
+
+    data class UseLocal(
+        val model: LocalModelEntity,
+        val intent: PromptIntent,
+        val reason: String,
+        val hasConfiguredCloudButUnreachable: Boolean = false
+    ) : HybridRouteDecision
+
+    data class Unavailable(
+        val reason: String,
+        val cloudConnectionFailed: Boolean = false,
+        val needsAnyModels: Boolean = false
+    ) : HybridRouteDecision
+}
+
+object HybridModelRouter {
+
+    fun isNetworkConnected(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        val hasTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+        val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        return hasTransport && (hasInternet || caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
+    }
+
+    fun hasValidatedInternet(context: Context): Boolean {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return false
+        val network = cm.activeNetwork ?: return false
+        val caps = cm.getNetworkCapabilities(network) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+    }
+
+    fun classifyIntent(
+        prompt: String,
+        hasImage: Boolean,
+        hasDocument: Boolean,
+        wantsImageGen: Boolean
+    ): PromptIntent {
+        val lower = prompt.lowercase()
+        if (wantsImageGen || lower.startsWith("/imagine ") || containsAny(
+                lower,
+                "genera una imagen", "genera una foto", "crea una imagen", "dibuja ",
+                "generate an image", "create an image", "draw "
+            )
+        ) {
+            return PromptIntent.IMAGE_GENERATION
+        }
+        if (hasImage) return PromptIntent.VISION
+        if (hasDocument || prompt.length > 600 ||
+            containsAny(
+                lower,
+                "resumen", "resume", "summarize", "summary", "documento", "document",
+                "pdf", "docx", "contrato", "contract", "extract", "extrae", "analiza el texto"
+            )
+        ) {
+            return PromptIntent.DOCUMENT_LONG_CONTEXT
+        }
+        if (containsAny(
+                lower,
+                "code", "código", "codigo", "kotlin", "python", "java", "javascript", "typescript",
+                "sql", "html", "css", "json", "regex", "bug", "error", "stacktrace", "compile",
+                "function", "función", "funcion", "clase", "class", "algoritmo", "algorithm",
+                "math", "matemática", "matematicas", "ecuación", "ecuacion", "calcula", "solve"
+            )
+        ) {
+            return PromptIntent.CODING_AND_MATH
+        }
+        if (prompt.length <= 75) return PromptIntent.QUICK_CHAT
+        return PromptIntent.GENERAL_REASONING
+    }
+
+    fun route(
+        context: Context,
+        prompt: String,
+        hasImage: Boolean,
+        hasDocument: Boolean,
+        wantsImageGen: Boolean,
+        downloadedLocalModels: List<LocalModelEntity>,
+        cloudProviders: List<CloudProviderEntity>,
+        loadedChatModelId: String? = null
+    ): HybridRouteDecision {
+        val intent = classifyIntent(prompt, hasImage, hasDocument, wantsImageGen)
+        val readyLocalModels = downloadedLocalModels.filter {
+            it.isDownloaded &&
+                it.filePath.isNotBlank() &&
+                it.capability != ModelCapability.AUDIO.name &&
+                it.capability != ModelCapability.VOICE.name &&
+                File(it.filePath).exists() &&
+                (it.capability != ModelCapability.VISION.name ||
+                    (it.mmprojPath.isNotBlank() && File(it.mmprojPath).exists()))
+        }
+        val bestLocal = pickBestLocalModel(
+            intent = intent,
+            readyModels = readyLocalModels,
+            loadedChatModelId = loadedChatModelId,
+            isPluginRequest = false
+        )
+        val enabledCloudProviders = cloudProviders.filter {
+            it.isEnabled && it.hasConfiguredParameters()
+        }
+        val hasInternet = hasValidatedInternet(context)
+        val hasLanOrWifi = isNetworkConnected(context)
+
+        // Image generation always targets a local Stable Diffusion model
+        if (intent == PromptIntent.IMAGE_GENERATION) {
+            return if (bestLocal != null && bestLocal.capability == ModelCapability.IMAGE.name) {
+                HybridRouteDecision.UseLocal(
+                    model = bestLocal,
+                    intent = intent,
+                    reason = "Local Stable Diffusion selected",
+                    hasConfiguredCloudButUnreachable = enabledCloudProviders.isNotEmpty() && !hasInternet
+                )
+            } else {
+                val hasNoModelsAtAll = readyLocalModels.isEmpty() && enabledCloudProviders.isEmpty()
+                HybridRouteDecision.Unavailable(
+                    reason = "No local image generation model downloaded. Download one in Models -> Catalog -> Image.",
+                    cloudConnectionFailed = false,
+                    needsAnyModels = hasNoModelsAtAll
+                )
+            }
+        }
+
+        val reachableCloudProviders = enabledCloudProviders.filter { provider ->
+            val type = runCatching { CloudProviderType.valueOf(provider.type) }
+                .getOrDefault(CloudProviderType.CUSTOM)
+            when (type) {
+                CloudProviderType.OLLAMA, CloudProviderType.LM_STUDIO, CloudProviderType.CUSTOM -> {
+                    val isLan = provider.baseUrl.contains("192.168.") ||
+                        provider.baseUrl.contains("10.") ||
+                        provider.baseUrl.contains("127.0.0.1") ||
+                        provider.baseUrl.contains("localhost")
+                    if (isLan) hasLanOrWifi else hasInternet
+                }
+                else -> hasInternet
+            }
+        }
+
+        if (reachableCloudProviders.isNotEmpty()) {
+            val cloudCandidates = rankCloudModels(intent, reachableCloudProviders)
+            if (cloudCandidates.isNotEmpty()) {
+                return HybridRouteDecision.UseCloud(
+                    candidates = cloudCandidates,
+                    intent = intent,
+                    fallbackLocalModel = bestLocal
+                )
+            }
+        }
+
+        if (bestLocal != null) {
+            val reason = when {
+                !hasInternet && !hasLanOrWifi -> "Offline mode"
+                enabledCloudProviders.isEmpty() -> "Local model selected"
+                else -> "Cloud unreachable"
+            }
+            return HybridRouteDecision.UseLocal(
+                model = bestLocal,
+                intent = intent,
+                reason = reason,
+                hasConfiguredCloudButUnreachable = enabledCloudProviders.isNotEmpty()
+            )
+        }
+
+        val hasNoModelsAtAll = readyLocalModels.isEmpty() && enabledCloudProviders.isEmpty()
+        val cloudUnreachable = enabledCloudProviders.isNotEmpty() &&
+            (!hasInternet || reachableCloudProviders.isEmpty())
+        return HybridRouteDecision.Unavailable(
+            reason = when {
+                cloudUnreachable -> "Offline and could not connect to cloud models."
+                hasNoModelsAtAll -> "No local models downloaded and no cloud APIs configured."
+                else -> "No compatible local or cloud model available for this request."
+            },
+            cloudConnectionFailed = cloudUnreachable,
+            needsAnyModels = hasNoModelsAtAll
+        )
+    }
+
+    fun pickBestLocalModel(
+        intent: PromptIntent,
+        readyModels: List<LocalModelEntity>,
+        loadedChatModelId: String? = null,
+        isPluginRequest: Boolean = false
+    ): LocalModelEntity? {
+        val generativeModels = readyModels.filter {
+            it.capability != ModelCapability.AUDIO.name && it.capability != ModelCapability.VOICE.name
+        }
+        val compatibleModels = when (intent) {
+            PromptIntent.IMAGE_GENERATION -> generativeModels.filter {
+                it.capability == ModelCapability.IMAGE.name
+            }
+            PromptIntent.VISION -> generativeModels.filter {
+                it.supportsCapability(ModelCapability.VISION)
+            }
+            PromptIntent.CODING_AND_MATH,
+            PromptIntent.DOCUMENT_LONG_CONTEXT,
+            PromptIntent.QUICK_CHAT,
+            PromptIntent.GENERAL_REASONING -> generativeModels.filter {
+                it.supportsCapability(ModelCapability.CHAT)
+            }
+        }
+        if (compatibleModels.isEmpty()) return null
+
+        return compatibleModels.maxByOrNull { model ->
+            var score = 0f
+            val cap = runCatching { ModelCapability.valueOf(model.capability) }
+                .getOrDefault(ModelCapability.CHAT)
+            val supportsChat = model.supportsCapability(ModelCapability.CHAT)
+            val nameLower = model.name.lowercase()
+            val familyLower = model.family.lowercase()
+            val chatBaseBonus = when {
+                cap == ModelCapability.CHAT -> 500f
+                supportsChat -> 440f
+                else -> 0f
+            }
+            val warmRamBonus = if (loadedChatModelId != null && model.id == loadedChatModelId && supportsChat) {
+                if (isPluginRequest) 240f else 180f
+            } else {
+                0f
+            }
+
+            if (isPluginRequest && intent != PromptIntent.VISION && intent != PromptIntent.IMAGE_GENERATION) {
+                score += chatBaseBonus + warmRamBonus
+                // Prefer agile, reliable lightweight instruction models (0.6B–2.2B) for plugin tasks
+                score += when {
+                    model.parameterBillions in 0.6f..2.2f -> 180f
+                    model.parameterBillions in 2.21f..3.8f -> 110f
+                    model.parameterBillions < 0.6f -> 70f
+                    else -> -80f
+                }
+                if ("qwen" in familyLower || "gemma" in familyLower || "llama" in familyLower || "lfm" in familyLower) {
+                    score += 25f
+                }
+                score
+            } else {
+                when (intent) {
+                    PromptIntent.IMAGE_GENERATION -> {
+                        score += 1000f + model.parameterBillions * 25f +
+                            (if ("Q8" in model.quantization || "FLUX" in nameLower) 10f else 0f)
+                    }
+                    PromptIntent.VISION -> {
+                        score += 1000f + model.parameterBillions * 25f
+                    }
+                    PromptIntent.CODING_AND_MATH -> {
+                        score += chatBaseBonus + (warmRamBonus * 0.65f)
+                        if ("qwen" in familyLower || "coder" in nameLower || "deepseek" in familyLower) score += 120f
+                        if ("gemma" in familyLower || "llama" in familyLower) score += 60f
+                        score += model.parameterBillions * 25f
+                    }
+                    PromptIntent.DOCUMENT_LONG_CONTEXT -> {
+                        score += chatBaseBonus + (warmRamBonus * 0.7f)
+                        score += (model.contextLimit / 1024f) * 35f
+                        score += model.parameterBillions * 20f
+                    }
+                    PromptIntent.QUICK_CHAT -> {
+                        score += chatBaseBonus + (warmRamBonus * 1.25f)
+                        score += (5f - model.parameterBillions.coerceAtMost(4.5f)) * 20f
+                    }
+                    PromptIntent.GENERAL_REASONING -> {
+                        score += chatBaseBonus + (warmRamBonus * 0.75f)
+                        score += model.parameterBillions * 22f
+                        if (model.isRecommended) score += 15f
+                    }
+                }
+                score
+            }
+        }
+    }
+
+    fun rankCloudModels(
+        intent: PromptIntent,
+        providers: List<CloudProviderEntity>
+    ): List<Pair<CloudProviderEntity, String>> {
+        if (providers.isEmpty()) return emptyList()
+        val scored = mutableListOf<Pair<Float, Pair<CloudProviderEntity, String>>>()
+
+        for (provider in providers) {
+            val type = runCatching { CloudProviderType.valueOf(provider.type) }
+                .getOrDefault(CloudProviderType.CUSTOM)
+            val candidateModels = (listOf(provider.selectedModel) +
+                provider.availableModelsCsv.split(',').map { it.trim() })
+                .filter { it.isNotBlank() }
+                .distinct()
+
+            for (modelId in candidateModels) {
+                var score = 0f
+                val m = modelId.lowercase()
+                if (modelId == provider.selectedModel) score += 15f
+                when (provider.lastTestedOk) {
+                    true -> score += 25f
+                    false -> score -= 20f
+                    null -> Unit
+                }
+
+                when (intent) {
+                    PromptIntent.VISION -> {
+                        val supportsVision = type in setOf(
+                            CloudProviderType.OPENAI,
+                            CloudProviderType.ANTHROPIC,
+                            CloudProviderType.GEMINI,
+                            CloudProviderType.OPENROUTER
+                        ) || "vision" in m || "vl" in m || "4o" in m || "gemini" in m || "claude" in m
+                        if (!supportsVision) continue
+                        score += 500f
+                        if ("4o" in m || "2.5" in m || "sonnet" in m) score += 60f
+                    }
+                    PromptIntent.CODING_AND_MATH -> {
+                        if (type == CloudProviderType.DEEPSEEK || "reasoner" in m || "o3" in m || "o1" in m) score += 160f
+                        if ("sonnet" in m || "claude" in m || "gpt-4o" in m || "2.5-pro" in m || "qwen" in m || "coder" in m) score += 130f
+                        if ("mini" in m || "flash" in m || "haiku" in m) score += 70f
+                    }
+                    PromptIntent.DOCUMENT_LONG_CONTEXT -> {
+                        if ("gemini" in m || "128k" in m || "32k" in m || "sonnet" in m || "gpt-4" in m) score += 150f
+                        if (type == CloudProviderType.GEMINI || type == CloudProviderType.KIMI || type == CloudProviderType.ANTHROPIC) score += 80f
+                    }
+                    PromptIntent.QUICK_CHAT -> {
+                        if ("flash" in m || "mini" in m || "haiku" in m || "chat" in m || "3.2" in m) score += 140f
+                        if (type == CloudProviderType.GEMINI || type == CloudProviderType.OPENAI || type == CloudProviderType.OLLAMA) score += 40f
+                    }
+                    PromptIntent.GENERAL_REASONING -> {
+                        if ("gpt-4o" in m || "sonnet" in m || "gemini-2.5" in m || "70b" in m || "deepseek" in m) score += 120f
+                        else score += 60f
+                    }
+                    PromptIntent.IMAGE_GENERATION -> {
+                        score += 40f
+                    }
+                }
+
+                scored += score to (provider to modelId)
+            }
+        }
+
+        return scored
+            .sortedByDescending { it.first }
+            .map { it.second }
+    }
+
+    fun pickBestCloudModel(
+        intent: PromptIntent,
+        verifiedProviders: List<CloudProviderEntity>
+    ): Pair<CloudProviderEntity, String>? = rankCloudModels(intent, verifiedProviders).firstOrNull()
+
+    private fun containsAny(text: String, vararg terms: String): Boolean =
+        terms.any { it in text }
+}

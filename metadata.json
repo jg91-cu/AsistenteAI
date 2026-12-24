@@ -1,0 +1,8 @@
+{
+  "name": "AsistenteAI",
+  "description": "Hybrid on-device and cloud LLM chat client with GGUF inference, multimodal vision, local image generation, voice agent, and document parsing.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

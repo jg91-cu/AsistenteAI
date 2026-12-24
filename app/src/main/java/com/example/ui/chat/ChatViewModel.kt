@@ -1,0 +1,1493 @@
+package com.example.ui.chat
+
+import android.content.Context
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.Uri
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewModelScope
+import com.example.AppContainer
+import com.example.agent.AgentRuntimeState
+import com.example.agent.AgentWakeService
+import com.example.data.local.AttachmentType
+import com.example.data.local.ChatMessageEntity
+import com.example.data.local.ChatSessionEntity
+import com.example.data.local.CloudProviderEntity
+import com.example.data.local.ExecutionMode
+import com.example.data.local.LocalModelEntity
+import com.example.data.local.MessageRole
+import com.example.data.local.ModelCapability
+import com.example.data.local.TaskWorkflowEntity
+import com.example.data.prefs.AppSettings
+import com.example.data.prefs.BankCardEntry
+import com.example.data.prefs.SpeechRecognitionMode
+import com.example.engine.BancaRemotaPluginExecutor
+import com.example.engine.BancaWorkflowPhase
+import com.example.engine.ChatMediaAction
+import com.example.engine.ConversationMemoryHelper
+import com.example.engine.CustomInstructionsHelper
+import com.example.engine.DeviceAdvisor
+import com.example.engine.DeviceHardwareProfile
+import com.example.engine.DownloadProgressState
+import com.example.engine.EtecsaPluginExecutor
+import com.example.engine.HybridModelRouter
+import com.example.engine.HybridRouteDecision
+import com.example.engine.LoadedEngineState
+import com.example.engine.MediaFileMatch
+import com.example.engine.ParsedDocument
+import com.example.engine.ToolTagSanitizer
+import com.example.ui.i18n.stringsForLanguage
+import com.example.agent.AgentStatus
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import java.io.File
+import java.util.UUID
+
+data class ChatUiState(
+    val activeSession: ChatSessionEntity? = null,
+    val sessions: List<ChatSessionEntity> = emptyList(),
+    val messages: List<ChatMessageEntity> = emptyList(),
+    val workflows: List<TaskWorkflowEntity> = emptyList(),
+    val executionMode: ExecutionMode = ExecutionMode.HYBRID,
+    val downloadedLocalModels: List<LocalModelEntity> = emptyList(),
+    val enabledCloudProviders: List<CloudProviderEntity> = emptyList(),
+    val engineState: LoadedEngineState = LoadedEngineState(),
+    val isOnline: Boolean = false,
+    val pendingImageUri: Uri? = null,
+    val pendingDocument: ParsedDocument? = null,
+    val isGenerating: Boolean = false,
+    val streamingMessageId: String? = null,
+    val liveTokensPerSec: Float = 0f,
+    val imageGenerationMode: Boolean = false,
+    val statusNotice: String? = null,
+    val deviceProfile: DeviceHardwareProfile? = null,
+    val agentEnabled: Boolean = true,
+    val agentBackgroundEnabled: Boolean = false,
+    val agentName: String = "Asistente",
+    val agentRuntimeState: AgentRuntimeState = AgentRuntimeState(),
+    val speechRecognitionMode: SpeechRecognitionMode = SpeechRecognitionMode.ANDROID_GOOGLE,
+    val activeOfflineSttModel: LocalModelEntity? = null,
+    val offlineSttDownloadProgress: DownloadProgressState? = null,
+    val isRecordingOfflineDictation: Boolean = false,
+    val isTranscribingOfflineDictation: Boolean = false,
+    val offlineDictationAmplitude: Float = 0f,
+    val offlineDictationPartial: String = "",
+    val showInstallOfflineSttDialog: Boolean = false,
+    val hasResolvedInitialSession: Boolean = false,
+    val hasConfiguredModels: Boolean = false,
+    val bancaWorkflowPhase: BancaWorkflowPhase = BancaWorkflowPhase.Idle,
+    val mediaActions: Map<String, ChatMediaAction> = emptyMap(),
+    val isFlashlightOn: Boolean = false
+)
+
+class ChatViewModel(
+    private val context: Context,
+    private val container: AppContainer
+) : ViewModel() {
+
+    private val chatDao = container.database.chatDao()
+    private val modelDao = container.database.modelDao()
+    private val cloudDao = container.database.cloudProviderDao()
+    private val workflowDao = container.database.workflowDao()
+
+    private val _activeSessionId = container.activeChatSessionId
+    private val _localUi = MutableStateFlow(ChatUiState())
+
+    private var generationJob: Job? = null
+    private var dictationJob: Job? = null
+    private val dictationStopSignal = AtomicBoolean(false)
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val activeMessagesFlow = _activeSessionId.flatMapLatest { id ->
+        if (id == null) flowOf(emptyList()) else chatDao.observeMessages(id)
+    }
+
+    val uiState: StateFlow<ChatUiState> = combine(
+        chatDao.observeSessions(),
+        activeMessagesFlow,
+        modelDao.observeDownloadedModels(),
+        cloudDao.observeProviders(),
+        workflowDao.observeWorkflows(),
+        container.localInferenceEngine.state,
+        container.settingsStore.settings,
+        container.agentManager.state,
+        container.modelDownloadManager.downloads,
+        container.bancaRemotaPluginExecutor.workflowPhase,
+        container.devicePluginExecutor.mediaActionsByMessageId,
+        container.devicePluginExecutor.isFlashlightOn,
+        _localUi
+    ) { values ->
+        @Suppress("UNCHECKED_CAST")
+        val sessions = values[0] as List<ChatSessionEntity>
+        @Suppress("UNCHECKED_CAST")
+        val messages = values[1] as List<ChatMessageEntity>
+        @Suppress("UNCHECKED_CAST")
+        val downloadedModels = (values[2] as List<LocalModelEntity>).filter {
+            it.isDownloaded && it.filePath.isNotBlank() && File(it.filePath).exists()
+        }
+        @Suppress("UNCHECKED_CAST")
+        val providers = values[3] as List<CloudProviderEntity>
+        @Suppress("UNCHECKED_CAST")
+        val workflows = values[4] as List<TaskWorkflowEntity>
+        val engineState = values[5] as LoadedEngineState
+        val settings = values[6] as AppSettings
+        val agentState = values[7] as AgentRuntimeState
+        @Suppress("UNCHECKED_CAST")
+        val downloads = values[8] as Map<String, DownloadProgressState>
+        val bancaPhase = values[9] as BancaWorkflowPhase
+        @Suppress("UNCHECKED_CAST")
+        val mediaActions = values[10] as Map<String, ChatMediaAction>
+        val isFlashlightOn = values[11] as Boolean
+        val local = values[12] as ChatUiState
+
+        val enabledProviders = providers.filter { it.isEnabled && it.hasConfiguredParameters() }
+        val activeSession = sessions.firstOrNull { it.id == _activeSessionId.value }
+
+        val sherpaModels = downloadedModels.filter {
+            (it.capability == ModelCapability.VOICE.name || it.capability == ModelCapability.AUDIO.name) &&
+                it.runtimeEngine == "sherpa-onnx" &&
+                container.sherpaOnnxSpeechEngine.isModelReady(it)
+        }
+        val activeSttModel = sherpaModels.firstOrNull { it.id == settings.activeOfflineSttModelId }
+            ?: sherpaModels.firstOrNull()
+        val sttDownload = downloads["sherpa_whisper_base"]
+            ?: downloads.values.firstOrNull { it.modelId.startsWith("sherpa_") }
+
+        val hasGenerativeLocal = downloadedModels.any {
+            it.capability != ModelCapability.VOICE.name && it.capability != ModelCapability.AUDIO.name
+        } || engineState.loadedChatModel != null || engineState.loadedVisionModel != null || engineState.loadedImageModel != null
+        val hasConfiguredModels = hasGenerativeLocal || enabledProviders.isNotEmpty()
+
+        local.copy(
+            activeSession = activeSession,
+            sessions = sessions,
+            messages = messages,
+            downloadedLocalModels = downloadedModels,
+            workflows = workflows,
+            enabledCloudProviders = enabledProviders,
+            engineState = engineState,
+            agentEnabled = settings.agentEnabled,
+            agentBackgroundEnabled = settings.agentBackgroundEnabled,
+            agentName = settings.agentName,
+            agentRuntimeState = agentState,
+            speechRecognitionMode = settings.speechRecognitionMode,
+            activeOfflineSttModel = activeSttModel,
+            offlineSttDownloadProgress = sttDownload,
+            showInstallOfflineSttDialog = local.showInstallOfflineSttDialog || agentState.needsOfflineSttInstallPrompt,
+            hasConfiguredModels = hasConfiguredModels,
+            bancaWorkflowPhase = bancaPhase,
+            mediaActions = mediaActions,
+            isFlashlightOn = isFlashlightOn
+        )
+    }
+        .flowOn(Dispatchers.IO)
+        .stateIn(
+            scope = viewModelScope,
+            started = SharingStarted.Eagerly,
+            initialValue = _localUi.value
+        )
+
+    init {
+        registerConnectivityWatcher()
+        viewModelScope.launch(Dispatchers.IO) {
+            val profile = DeviceAdvisor.inspect(context)
+            val online = HybridModelRouter.isNetworkConnected(context)
+            val settings = container.settingsStore.settings.first()
+            if (_activeSessionId.value == null) {
+                val recent = chatDao.getMostRecentSession()
+                if (recent != null) {
+                    _activeSessionId.value = recent.id
+                }
+            }
+            if (settings.agentEnabled && container.etecsaPluginExecutor.detectCubanNumberInfo(settings).isCubaDetected) {
+                if (settings.etecsaPluginEnabled) {
+                    container.etecsaPluginExecutor.ensureEtecsaChatSession(settings)
+                }
+                if (settings.bancaPluginEnabled) {
+                    container.bancaRemotaPluginExecutor.ensureBancaChatSession(settings)
+                }
+            }
+            _localUi.update {
+                it.copy(
+                    deviceProfile = profile,
+                    executionMode = ExecutionMode.HYBRID,
+                    isOnline = online,
+                    hasResolvedInitialSession = true
+                )
+            }
+        }
+    }
+
+    private fun registerConnectivityWatcher() {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                _localUi.update { it.copy(isOnline = HybridModelRouter.isNetworkConnected(context)) }
+            }
+
+            override fun onLost(network: Network) {
+                _localUi.update { it.copy(isOnline = HybridModelRouter.isNetworkConnected(context)) }
+            }
+        }
+        networkCallback = cb
+        runCatching { cm.registerDefaultNetworkCallback(cb) }
+    }
+
+    override fun onCleared() {
+        super.onCleared()
+        dictationStopSignal.set(true)
+        dictationJob?.cancel()
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+        networkCallback?.let { cb -> runCatching { cm?.unregisterNetworkCallback(cb) } }
+    }
+
+    fun selectSession(sessionId: String) {
+        _activeSessionId.value = sessionId
+    }
+
+    fun createNewSession() {
+        _activeSessionId.value = null
+        _localUi.update {
+            it.copy(pendingImageUri = null, pendingDocument = null, statusNotice = null)
+        }
+    }
+
+    fun toggleImageGenerationMode() {
+        _localUi.update { it.copy(imageGenerationMode = !it.imageGenerationMode) }
+    }
+
+    fun attachImage(uri: Uri?) {
+        _localUi.update { it.copy(pendingImageUri = uri) }
+    }
+
+    fun attachDocument(uri: Uri) {
+        viewModelScope.launch {
+            container.documentParser.parseUri(uri).fold(
+                onSuccess = { doc ->
+                    _localUi.update {
+                        it.copy(
+                            pendingDocument = doc,
+                            statusNotice = "Attached ${doc.fileName} (${doc.charCount} chars)"
+                        )
+                    }
+                },
+                onFailure = { err ->
+                    _localUi.update {
+                        it.copy(statusNotice = "Failed to parse document: ${err.message}")
+                    }
+                }
+            )
+        }
+    }
+
+    fun clearPendingAttachments() {
+        _localUi.update { it.copy(pendingImageUri = null, pendingDocument = null) }
+    }
+
+    fun clearStatusNotice() {
+        _localUi.update { it.copy(statusNotice = null) }
+    }
+
+    fun togglePinSession(session: ChatSessionEntity) {
+        viewModelScope.launch {
+            chatDao.upsertSession(session.copy(isPinned = !session.isPinned))
+        }
+    }
+
+    fun deleteSession(sessionId: String) {
+        viewModelScope.launch {
+            chatDao.deleteSession(sessionId)
+            if (_activeSessionId.value == sessionId) {
+                _activeSessionId.value = null
+            }
+        }
+    }
+
+    fun renameSession(session: ChatSessionEntity, newTitle: String) {
+        if (newTitle.isBlank()) return
+        viewModelScope.launch {
+            chatDao.upsertSession(session.copy(title = newTitle.trim()))
+        }
+    }
+
+    fun saveCustomWorkflow(title: String, description: String, systemPrompt: String, template: String) {
+        if (title.isBlank() || template.isBlank()) return
+        viewModelScope.launch {
+            workflowDao.upsertWorkflow(
+                TaskWorkflowEntity(
+                    id = "wf_${UUID.randomUUID().toString().take(8)}",
+                    title = title.trim(),
+                    description = description.trim().ifBlank { "Custom prompt workflow" },
+                    systemPrompt = systemPrompt.trim(),
+                    promptTemplate = template,
+                    category = "Custom",
+                    isCustom = true
+                )
+            )
+        }
+    }
+
+    fun onAgentOrbTapped(): Boolean {
+        val state = uiState.value
+        val status = state.agentRuntimeState.status
+        if (status == AgentStatus.SPEAKING ||
+            status == AgentStatus.GREETING ||
+            status == AgentStatus.LISTENING_COMMAND ||
+            status == AgentStatus.THINKING
+        ) {
+            container.agentManager.onOrbTapped()
+            return true
+        }
+        if (!state.hasConfiguredModels) {
+            container.agentManager.announceModelsRequired()
+            return true
+        }
+        return false
+    }
+
+    fun startVoiceCommandFromOrb() {
+        container.agentManager.startGreetingAndListen()
+    }
+
+    fun toggleAgentBackgroundListening(enabled: Boolean) {
+        viewModelScope.launch {
+            container.settingsStore.update { it.copy(agentBackgroundEnabled = enabled) }
+            if (enabled) {
+                runCatching { AgentWakeService.start(context) }
+            } else {
+                AgentWakeService.stop(context)
+                container.agentManager.stopListening()
+            }
+        }
+    }
+
+    fun pauseWakeWordForChatMic() {
+        container.agentManager.pauseWakeWordForChatMic()
+    }
+
+    fun resumeWakeWordIfConfigured() {
+        container.agentManager.resumeWakeWordIfConfigured()
+    }
+
+    fun requestShowInstallOfflineSttDialog() {
+        _localUi.update { it.copy(showInstallOfflineSttDialog = true) }
+    }
+
+    fun dismissInstallOfflineSttDialog() {
+        _localUi.update { it.copy(showInstallOfflineSttDialog = false) }
+        container.agentManager.dismissOfflineSttPrompt()
+    }
+
+    fun confirmInstallOfflineStt() {
+        dismissInstallOfflineSttDialog()
+        viewModelScope.launch {
+            val target = modelDao.observeAllModels().first().firstOrNull { it.id == "sherpa_whisper_base" }
+                ?: return@launch
+            val settings = container.settingsStore.settings.first()
+            val str = stringsForLanguage(settings.languageCode)
+            if (target.isDownloaded && container.sherpaOnnxSpeechEngine.isModelReady(target)) {
+                container.sherpaOnnxSpeechEngine.ensureLoaded(target, settings.languageCode)
+                container.settingsStore.update {
+                    it.copy(
+                        speechRecognitionMode = SpeechRecognitionMode.INTEGRATED_SHERPA_ONNX,
+                        activeOfflineSttModelId = target.id
+                    )
+                }
+                _localUi.update { it.copy(statusNotice = "${str.readyBadge}: ${target.name}") }
+                return@launch
+            }
+            container.modelDownloadManager.startDownload(target)
+            var sawActiveDownload = false
+            val installed = combine(
+                modelDao.observeDownloadedModels(),
+                container.modelDownloadManager.downloads
+            ) { list, dlMap ->
+                val ready = list.any {
+                    it.id == target.id &&
+                        it.isDownloaded &&
+                        container.sherpaOnnxSpeechEngine.isModelReady(it)
+                }
+                val dl = dlMap[target.id]
+                if (dl != null && !dl.statusLabel.startsWith("Error:")) {
+                    sawActiveDownload = true
+                }
+                when {
+                    ready -> true
+                    dl?.statusLabel?.startsWith("Error:") == true -> false
+                    sawActiveDownload && dl == null -> false
+                    else -> null
+                }
+            }.first { it != null } == true
+
+            if (installed) {
+                val readyTarget = modelDao.getModelById(target.id) ?: target
+                container.sherpaOnnxSpeechEngine.ensureLoaded(readyTarget, settings.languageCode)
+                container.settingsStore.update {
+                    it.copy(
+                        speechRecognitionMode = SpeechRecognitionMode.INTEGRATED_SHERPA_ONNX,
+                        activeOfflineSttModelId = readyTarget.id
+                    )
+                }
+                _localUi.update { it.copy(statusNotice = "${str.readyBadge}: ${readyTarget.name}") }
+            }
+        }
+    }
+
+    fun cancelOfflineSttDownload() {
+        val id = uiState.value.offlineSttDownloadProgress?.modelId ?: "sherpa_whisper_base"
+        container.modelDownloadManager.cancelDownload(id)
+    }
+
+    fun startOfflineDictation(onResult: (String) -> Unit) {
+        if (_localUi.value.isRecordingOfflineDictation || _localUi.value.isTranscribingOfflineDictation) return
+        val model = uiState.value.activeOfflineSttModel
+        if (model == null) {
+            requestShowInstallOfflineSttDialog()
+            return
+        }
+        dictationStopSignal.set(false)
+        container.agentManager.pauseWakeWordForChatMic()
+        dictationJob = viewModelScope.launch {
+            val settings = container.settingsStore.settings.first()
+            _localUi.update {
+                it.copy(
+                    isRecordingOfflineDictation = true,
+                    isTranscribingOfflineDictation = false,
+                    offlineDictationAmplitude = 0f,
+                    offlineDictationPartial = "",
+                    statusNotice = null
+                )
+            }
+            try {
+                val res = container.sherpaOnnxSpeechEngine.captureAndTranscribeOnce(
+                    model = model,
+                    languageCode = settings.languageCode,
+                    stopSignal = dictationStopSignal,
+                    autoStopOnSilence = true,
+                    onAmplitude = { amp ->
+                        _localUi.update { it.copy(offlineDictationAmplitude = amp) }
+                    },
+                    onPartialText = { partial ->
+                        _localUi.update { it.copy(offlineDictationPartial = partial) }
+                    },
+                    onProcessingStarted = {
+                        _localUi.update {
+                            it.copy(
+                                isRecordingOfflineDictation = false,
+                                isTranscribingOfflineDictation = true,
+                                offlineDictationAmplitude = 0f
+                            )
+                        }
+                    }
+                )
+                res.fold(
+                    onSuccess = { text ->
+                        if (text.isNotBlank()) {
+                            onResult(text)
+                        }
+                    },
+                    onFailure = { err ->
+                        _localUi.update { it.copy(statusNotice = "STT error: ${err.message}") }
+                    }
+                )
+            } finally {
+                _localUi.update {
+                    it.copy(
+                        isRecordingOfflineDictation = false,
+                        isTranscribingOfflineDictation = false,
+                        offlineDictationAmplitude = 0f,
+                        offlineDictationPartial = ""
+                    )
+                }
+                container.agentManager.resumeWakeWordIfConfigured()
+            }
+        }
+    }
+
+    fun stopOfflineDictation() {
+        dictationStopSignal.set(true)
+    }
+
+    fun stopGeneration() {
+        generationJob?.cancel()
+        container.localInferenceEngine.cancelActiveGeneration()
+        _localUi.update { it.copy(isGenerating = false, streamingMessageId = null) }
+    }
+
+    fun sendMessage(
+        rawPrompt: String,
+        overrideSystemPrompt: String? = null,
+        speakReply: Boolean = false
+    ) {
+        val trimmed = rawPrompt.trim()
+        val currentUi = uiState.value
+        if (trimmed.isEmpty() && currentUi.pendingDocument == null && currentUi.pendingImageUri == null) return
+        if (currentUi.isGenerating) return
+
+        generationJob = viewModelScope.launch {
+            var settings = container.settingsStore.settings.first()
+            val detected = CustomInstructionsHelper.detectMemoryUpdates(trimmed)
+            var savedMemoryNotice: String? = null
+            if (detected.instructions.isNotEmpty() || detected.preferences.isNotEmpty()) {
+                val newlySavedInstructions = mutableListOf<String>()
+                val newlySavedPreferences = mutableListOf<String>()
+                container.settingsStore.update { current ->
+                    var nextInstructions = current.customInstructions
+                    var nextInstEnabled = current.customInstructionsEnabled
+                    for (inst in detected.instructions) {
+                        val (merged, added) = CustomInstructionsHelper.mergeInstruction(nextInstructions, inst)
+                        if (added) {
+                            nextInstructions = merged
+                            nextInstEnabled = true
+                            newlySavedInstructions.add(inst)
+                        }
+                    }
+                    var nextPrefs = current.userPreferences
+                    var nextMemEnabled = current.userMemoryEnabled
+                    for (pref in detected.preferences) {
+                        val (merged, added) = CustomInstructionsHelper.mergePreference(nextPrefs, pref)
+                        if (added) {
+                            nextPrefs = merged
+                            nextMemEnabled = true
+                            newlySavedPreferences.add(pref)
+                        }
+                    }
+                    current.copy(
+                        customInstructionsEnabled = nextInstEnabled,
+                        customInstructions = nextInstructions,
+                        userMemoryEnabled = nextMemEnabled,
+                        userPreferences = nextPrefs
+                    )
+                }
+                settings = container.settingsStore.settings.first()
+                val str = stringsForLanguage(settings.languageCode)
+                val notices = buildList {
+                    if (newlySavedPreferences.isNotEmpty()) {
+                        add(String.format(str.preferenceSavedNotice, newlySavedPreferences.joinToString("; ")))
+                    }
+                    if (newlySavedInstructions.isNotEmpty()) {
+                        add(String.format(str.instructionSavedNotice, newlySavedInstructions.joinToString("; ")))
+                    }
+                }
+                if (notices.isNotEmpty()) {
+                    savedMemoryNotice = notices.joinToString(" • ")
+                }
+            }
+
+            val mode = currentUi.executionMode
+            val doc = currentUi.pendingDocument
+            val imgUri = currentUi.pendingImageUri
+            var effectiveNotice = savedMemoryNotice
+            val strLang = stringsForLanguage(settings.languageCode)
+
+            val isPlainPrompt = doc == null &&
+                imgUri == null &&
+                !currentUi.imageGenerationMode &&
+                !trimmed.startsWith("/imagine ")
+            val isBancaRequest = isPlainPrompt &&
+                container.bancaRemotaPluginExecutor.isServiceRequest(trimmed, settings)
+
+            if (isBancaRequest) {
+                container.bancaRemotaPluginExecutor.ensureBancaChatSession(settings)
+                if (_activeSessionId.value != BancaRemotaPluginExecutor.BANCA_CHAT_SESSION_ID) {
+                    _activeSessionId.value = BancaRemotaPluginExecutor.BANCA_CHAT_SESSION_ID
+                    effectiveNotice = listOfNotNull(effectiveNotice, strLang.bancaMovedToChatNotice)
+                        .joinToString(" • ")
+                }
+            } else if (_activeSessionId.value == BancaRemotaPluginExecutor.BANCA_CHAT_SESSION_ID) {
+                val lastAssistantMsg = chatDao.getMessagesOnce(BancaRemotaPluginExecutor.BANCA_CHAT_SESSION_ID)
+                    .lastOrNull { it.role == MessageRole.ASSISTANT.name }
+                    ?.content
+                val isRelatedToBanca = isPlainPrompt &&
+                    container.bancaRemotaPluginExecutor.isPromptRelatedToBanca(trimmed, settings, lastAssistantMsg)
+                if (!isRelatedToBanca) {
+                    _activeSessionId.value = null
+                    effectiveNotice = listOfNotNull(effectiveNotice, strLang.bancaRedirectNotice)
+                        .joinToString(" • ")
+                }
+            } else if (_activeSessionId.value == EtecsaPluginExecutor.ETECSA_CHAT_SESSION_ID) {
+                val lastAssistantMsg = chatDao.getMessagesOnce(EtecsaPluginExecutor.ETECSA_CHAT_SESSION_ID)
+                    .lastOrNull { it.role == MessageRole.ASSISTANT.name }
+                    ?.content
+                val isRelatedToEtecsa = isPlainPrompt &&
+                    container.etecsaPluginExecutor.isPromptRelatedToEtecsa(trimmed, settings, lastAssistantMsg)
+                if (!isRelatedToEtecsa) {
+                    _activeSessionId.value = null
+                    effectiveNotice = listOfNotNull(effectiveNotice, strLang.etecsaRedirectNotice)
+                        .joinToString(" • ")
+                }
+            }
+
+            val sessionId = ensureSession(trimmed, mode, settings, overrideSystemPrompt)
+            val session = chatDao.getSessionById(sessionId)
+
+            val attachmentType = when {
+                imgUri != null -> AttachmentType.IMAGE
+                doc != null -> AttachmentType.DOCUMENT
+                else -> AttachmentType.NONE
+            }
+            val attachmentName = when {
+                imgUri != null -> "Image attached"
+                doc != null -> doc.fileName
+                else -> ""
+            }
+
+            val promptWithDocument = if (doc != null) {
+                buildString {
+                    append(trimmed.ifBlank { "Summarize and analyze the attached document." })
+                    append("\n\n--- Attached Document: ${doc.fileName} ---\n")
+                    append(doc.extractedText)
+                }
+            } else {
+                trimmed
+            }
+
+            val userMsg = ChatMessageEntity(
+                id = UUID.randomUUID().toString(),
+                sessionId = sessionId,
+                role = MessageRole.USER.name,
+                content = trimmed.ifBlank { "Analyze ${doc?.fileName ?: "attachment"}" },
+                attachmentName = attachmentName,
+                attachmentType = attachmentType.name,
+                attachmentUri = imgUri?.toString().orEmpty(),
+                timestamp = System.currentTimeMillis()
+            )
+            chatDao.upsertMessage(userMsg)
+            _localUi.update {
+                it.copy(
+                    pendingImageUri = null,
+                    pendingDocument = null,
+                    isGenerating = true,
+                    liveTokensPerSec = 0f,
+                    statusNotice = effectiveNotice
+                )
+            }
+
+            val assistantMsgId = UUID.randomUUID().toString()
+            val modelLabel = resolveModelLabel(mode, currentUi)
+            val assistantMsg = ChatMessageEntity(
+                id = assistantMsgId,
+                sessionId = sessionId,
+                role = MessageRole.ASSISTANT.name,
+                content = "",
+                modelLabel = modelLabel,
+                timestamp = System.currentTimeMillis() + 1L
+            )
+            chatDao.upsertMessage(assistantMsg)
+            _localUi.update { it.copy(streamingMessageId = assistantMsgId) }
+
+            val history = chatDao.getMessagesOnce(sessionId)
+                .filter { it.id != assistantMsgId }
+                .map { if (it.id == userMsg.id) it.copy(content = promptWithDocument) else it }
+
+            runAssistantInference(
+                sessionId = sessionId,
+                session = session,
+                promptForModel = promptWithDocument,
+                imgUri = imgUri,
+                hasDocument = doc != null,
+                wantsImageGen = currentUi.imageGenerationMode || trimmed.startsWith("/imagine "),
+                assistantMsg = assistantMsg,
+                history = history,
+                mode = mode,
+                currentUi = currentUi,
+                settings = settings,
+                overrideSystemPrompt = overrideSystemPrompt,
+                speakReply = speakReply
+            )
+        }
+    }
+
+    fun editMessageAndRegenerate(message: ChatMessageEntity, newRawText: String) {
+        val trimmed = newRawText.trim()
+        val currentUi = uiState.value
+        val hasImg = message.attachmentType == AttachmentType.IMAGE.name && message.attachmentUri.isNotBlank()
+        val hasDoc = message.attachmentType == AttachmentType.DOCUMENT.name
+        if (trimmed.isEmpty() && !hasImg && !hasDoc) return
+        if (currentUi.isGenerating) return
+        if (message.role != MessageRole.USER.name) return
+
+        generationJob = viewModelScope.launch {
+            var settings = container.settingsStore.settings.first()
+            val detected = CustomInstructionsHelper.detectMemoryUpdates(trimmed)
+            if (detected.instructions.isNotEmpty() || detected.preferences.isNotEmpty()) {
+                container.settingsStore.update { current ->
+                    var nextInst = current.customInstructions
+                    var nextInstEnabled = current.customInstructionsEnabled
+                    for (inst in detected.instructions) {
+                        val (merged, added) = CustomInstructionsHelper.mergeInstruction(nextInst, inst)
+                        if (added) {
+                            nextInst = merged
+                            nextInstEnabled = true
+                        }
+                    }
+                    var nextPrefs = current.userPreferences
+                    var nextMemEnabled = current.userMemoryEnabled
+                    for (pref in detected.preferences) {
+                        val (merged, added) = CustomInstructionsHelper.mergePreference(nextPrefs, pref)
+                        if (added) {
+                            nextPrefs = merged
+                            nextMemEnabled = true
+                        }
+                    }
+                    current.copy(
+                        customInstructionsEnabled = nextInstEnabled,
+                        customInstructions = nextInst,
+                        userMemoryEnabled = nextMemEnabled,
+                        userPreferences = nextPrefs
+                    )
+                }
+                settings = container.settingsStore.settings.first()
+            }
+            val sessionId = message.sessionId
+            val session = chatDao.getSessionById(sessionId)
+
+            val updatedUserMsg = message.copy(content = trimmed)
+            chatDao.upsertMessage(updatedUserMsg)
+
+            val allMsgs = chatDao.getMessagesOnce(sessionId)
+            val userIdx = allMsgs.indexOfFirst { it.id == message.id }
+            val prefixMsgs = if (userIdx >= 0) allMsgs.take(userIdx) else allMsgs
+            val history = prefixMsgs + updatedUserMsg
+
+            val nextMsg = if (userIdx >= 0) allMsgs.getOrNull(userIdx + 1) else null
+            val mode = currentUi.executionMode
+            val modelLabel = resolveModelLabel(mode, currentUi)
+
+            val assistantMsg = if (nextMsg != null && nextMsg.role == MessageRole.ASSISTANT.name) {
+                nextMsg.copy(
+                    content = "",
+                    modelLabel = modelLabel,
+                    tokensPerSec = 0f,
+                    latencyMs = 0L,
+                    tokenCount = 0,
+                    isError = false
+                )
+            } else {
+                val ts = if (nextMsg != null && nextMsg.timestamp > message.timestamp + 1L) {
+                    message.timestamp + ((nextMsg.timestamp - message.timestamp) / 2L)
+                } else {
+                    System.currentTimeMillis().coerceAtLeast(message.timestamp + 1L)
+                }
+                ChatMessageEntity(
+                    id = UUID.randomUUID().toString(),
+                    sessionId = sessionId,
+                    role = MessageRole.ASSISTANT.name,
+                    content = "",
+                    modelLabel = modelLabel,
+                    timestamp = ts
+                )
+            }
+            chatDao.upsertMessage(assistantMsg)
+
+            _localUi.update {
+                it.copy(
+                    isGenerating = true,
+                    liveTokensPerSec = 0f,
+                    streamingMessageId = assistantMsg.id,
+                    statusNotice = null
+                )
+            }
+
+            if (userIdx == 0 && session != null && trimmed.isNotBlank()) {
+                chatDao.upsertSession(session.copy(title = trimmed.take(36)))
+            }
+
+            val imgUri = message.attachmentUri.takeIf { it.isNotBlank() }?.let { runCatching { Uri.parse(it) }.getOrNull() }
+            runAssistantInference(
+                sessionId = sessionId,
+                session = chatDao.getSessionById(sessionId) ?: session,
+                promptForModel = trimmed,
+                imgUri = imgUri,
+                hasDocument = hasDoc,
+                wantsImageGen = trimmed.startsWith("/imagine "),
+                assistantMsg = assistantMsg,
+                history = history,
+                mode = mode,
+                currentUi = currentUi,
+                settings = settings,
+                overrideSystemPrompt = null
+            )
+        }
+    }
+
+    private suspend fun runAssistantInference(
+        sessionId: String,
+        session: ChatSessionEntity?,
+        promptForModel: String,
+        imgUri: Uri?,
+        hasDocument: Boolean,
+        wantsImageGen: Boolean,
+        assistantMsg: ChatMessageEntity,
+        history: List<ChatMessageEntity>,
+        mode: ExecutionMode,
+        currentUi: ChatUiState,
+        settings: AppSettings,
+        overrideSystemPrompt: String?,
+        speakReply: Boolean = false
+    ) {
+        val startMs = System.currentTimeMillis()
+        var modelLabel = assistantMsg.modelLabel
+        val baseSystemPrompt = overrideSystemPrompt
+            ?: session?.systemPrompt?.takeIf { it.isNotBlank() }
+            ?: settings.defaultSystemPrompt
+        val isEtecsaChatSession = sessionId == EtecsaPluginExecutor.ETECSA_CHAT_SESSION_ID
+        val isBancaChatSession = sessionId == BancaRemotaPluginExecutor.BANCA_CHAT_SESSION_ID
+        val isDevicePluginReq = imgUri == null && !hasDocument && !wantsImageGen &&
+            container.devicePluginExecutor.isServiceRequest(promptForModel, settings)
+        val isGooglePluginReq = imgUri == null && !hasDocument && !wantsImageGen &&
+            container.googleWorkspacePluginExecutor.isServiceRequest(promptForModel, settings)
+        val isEtecsaPluginReq = imgUri == null && !hasDocument && !wantsImageGen &&
+            (isEtecsaChatSession || container.etecsaPluginExecutor.isServiceRequest(promptForModel, settings))
+        val isBancaPluginReq = imgUri == null && !hasDocument && !wantsImageGen &&
+            (isBancaChatSession || container.bancaRemotaPluginExecutor.isServiceRequest(promptForModel, settings))
+        val isPluginServiceReq = isDevicePluginReq || isGooglePluginReq || isEtecsaPluginReq || isBancaPluginReq
+
+        // Inject ONLY the relevant plugin capability block so ordinary chat never distracts small local models into hallucinating [TOOL:...] tags
+        val pluginBlock = buildList {
+            if (isDevicePluginReq) add(container.devicePluginExecutor.buildPromptCapabilitiesBlock(settings))
+            if (isGooglePluginReq) add(container.googleWorkspacePluginExecutor.buildPromptCapabilitiesBlock(settings))
+            if (isEtecsaPluginReq) add(container.etecsaPluginExecutor.buildPromptCapabilitiesBlock(settings))
+            if (isBancaPluginReq) add(container.bancaRemotaPluginExecutor.buildPromptCapabilitiesBlock(settings))
+        }.filter { it.isNotBlank() }.joinToString("\n\n")
+        val localSystemPrompt = CustomInstructionsHelper.composeSystemPrompt(
+            baseSystemPrompt = baseSystemPrompt,
+            settings = settings,
+            sessionTopicSummary = session?.topicSummary.orEmpty(),
+            pluginCapabilitiesBlock = pluginBlock
+        )
+        val appStrings = stringsForLanguage(settings.languageCode)
+
+        try {
+            val directPlugin = if (imgUri == null && !hasDocument && !wantsImageGen) {
+                val devRes = container.devicePluginExecutor.tryHandleDirectCommand(promptForModel, settings)
+                when {
+                    devRes.handled -> devRes
+                    else -> {
+                        val etecsaRes = container.etecsaPluginExecutor.tryHandleDirectCommand(promptForModel, settings)
+                        if (etecsaRes.handled) etecsaRes
+                        else {
+                            val bancaRes = container.bancaRemotaPluginExecutor.tryHandleDirectCommand(promptForModel, settings)
+                            if (bancaRes.handled) bancaRes
+                            else container.googleWorkspacePluginExecutor.tryHandleDirectCommand(promptForModel, settings)
+                        }
+                    }
+                }
+            } else {
+                com.example.engine.PluginExecutionResult(false, "")
+            }
+            if (directPlugin.handled) {
+                val pluginLabel = "${settings.agentName} • ${directPlugin.toolUsed}"
+                val elapsed = System.currentTimeMillis() - startMs
+                directPlugin.mediaAction?.let { action ->
+                    container.devicePluginExecutor.recordMediaAction(assistantMsg.id, action)
+                }
+                chatDao.upsertMessage(
+                    assistantMsg.copy(
+                        content = directPlugin.message,
+                        modelLabel = pluginLabel,
+                        latencyMs = elapsed
+                    )
+                )
+                if (directPlugin.toolUsed.startsWith("ETECSA") &&
+                    sessionId != EtecsaPluginExecutor.ETECSA_CHAT_SESSION_ID
+                ) {
+                    container.etecsaPluginExecutor.logServiceActionToEtecsaChat(
+                        userActionText = promptForModel,
+                        assistantResultText = directPlugin.message,
+                        toolUsed = directPlugin.toolUsed,
+                        settings = settings
+                    )
+                } else if (directPlugin.toolUsed.startsWith("BANCA") &&
+                    sessionId != BancaRemotaPluginExecutor.BANCA_CHAT_SESSION_ID
+                ) {
+                    container.bancaRemotaPluginExecutor.logServiceActionToBancaChat(
+                        userActionText = promptForModel,
+                        assistantResultText = directPlugin.message,
+                        toolUsed = directPlugin.toolUsed,
+                        settings = settings
+                    )
+                }
+                if (speakReply) {
+                    container.agentManager.speakAssistantReply(directPlugin.message, forceSpeak = true)
+                }
+            } else {
+                val loadedChatModelId = container.localInferenceEngine.state.value.loadedChatModel?.id
+                val decision = if (isPluginServiceReq) {
+                    val intent = HybridModelRouter.classifyIntent(
+                        prompt = promptForModel,
+                        hasImage = false,
+                        hasDocument = false,
+                        wantsImageGen = false
+                    )
+                    val localOnly = HybridModelRouter.pickBestLocalModel(
+                        intent = intent,
+                        readyModels = currentUi.downloadedLocalModels,
+                        loadedChatModelId = loadedChatModelId,
+                        isPluginRequest = true
+                    )
+                    if (localOnly != null) {
+                        HybridRouteDecision.UseLocal(
+                            model = localOnly,
+                            intent = intent,
+                            reason = "Plugin service forced to Local model",
+                            hasConfiguredCloudButUnreachable = currentUi.enabledCloudProviders.isNotEmpty()
+                        )
+                    } else {
+                        HybridRouteDecision.Unavailable(
+                            reason = appStrings.pluginHybridNeedsLocalModelMsg,
+                            cloudConnectionFailed = false,
+                            needsAnyModels = currentUi.downloadedLocalModels.isEmpty() && currentUi.enabledCloudProviders.isEmpty()
+                        )
+                    }
+                } else {
+                    HybridModelRouter.route(
+                        context = context,
+                        prompt = promptForModel,
+                        hasImage = imgUri != null,
+                        hasDocument = hasDocument,
+                        wantsImageGen = wantsImageGen,
+                        downloadedLocalModels = currentUi.downloadedLocalModels,
+                        cloudProviders = currentUi.enabledCloudProviders,
+                        loadedChatModelId = loadedChatModelId
+                    )
+                }
+
+                when (decision) {
+                    is HybridRouteDecision.Unavailable -> {
+                        val guidanceText = when {
+                            isPluginServiceReq -> decision.reason
+                            decision.needsAnyModels -> appStrings.assistantNeedsModelsMessage
+                            decision.cloudConnectionFailed -> appStrings.cloudUnavailableMessage
+                            wantsImageGen -> appStrings.noLocalImageModelMsg
+                            else -> appStrings.cloudUnavailableMessage
+                        }
+                        modelLabel = settings.agentName
+                        val elapsed = System.currentTimeMillis() - startMs
+                        chatDao.upsertMessage(
+                            assistantMsg.copy(
+                                content = guidanceText,
+                                modelLabel = modelLabel,
+                                isError = false,
+                                latencyMs = elapsed
+                            )
+                        )
+                        if (speakReply || settings.agentEnabled) {
+                            container.agentManager.speakAssistantReply(guidanceText, forceSpeak = true)
+                        }
+                    }
+                    is HybridRouteDecision.UseCloud -> {
+                        val (cloudTopicSummary, cloudHistory) = ConversationMemoryHelper.buildCloudHistory(session, history)
+                        val cloudSystemPrompt = CustomInstructionsHelper.composeSystemPrompt(
+                            baseSystemPrompt = baseSystemPrompt,
+                            settings = settings,
+                            sessionTopicSummary = cloudTopicSummary,
+                            pluginCapabilitiesBlock = ""
+                        )
+
+                        var cloudSucceeded = false
+                        for ((candidateProvider, candidateModelId) in decision.candidates) {
+                            val chosenProvider = candidateProvider.copy(selectedModel = candidateModelId)
+                            val candidateLabel = "${chosenProvider.displayName} • $candidateModelId"
+                            try {
+                                val cloudFlow = container.cloudInferenceService.streamChat(
+                                    provider = chosenProvider,
+                                    history = cloudHistory,
+                                    systemPrompt = cloudSystemPrompt,
+                                    attachedImageUri = imgUri,
+                                    settings = settings
+                                )
+                                collectAndPersistStream(
+                                    tokenFlow = cloudFlow,
+                                    assistantMsg = assistantMsg.copy(modelLabel = candidateLabel),
+                                    startMs = startMs,
+                                    speakReply = speakReply,
+                                    allowPluginExecution = false,
+                                    userPromptForLog = promptForModel
+                                )
+                                modelLabel = candidateLabel
+                                cloudSucceeded = true
+                                break
+                            } catch (ce: kotlinx.coroutines.CancellationException) {
+                                throw ce
+                            } catch (_: Exception) {
+                                // Silently try next cloud candidate or transparent local fallback
+                            }
+                        }
+
+                        if (!cloudSucceeded) {
+                            val fallbackLocal = decision.fallbackLocalModel
+                            if (fallbackLocal != null) {
+                                modelLabel = fallbackLocal.name
+                                chatDao.upsertMessage(assistantMsg.copy(modelLabel = modelLabel))
+                                try {
+                                    executeLocalModelInference(
+                                        model = fallbackLocal,
+                                        session = session,
+                                        prompt = promptForModel,
+                                        imgUri = imgUri,
+                                        systemPrompt = localSystemPrompt,
+                                        history = history,
+                                        assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
+                                        settings = settings,
+                                        startMs = startMs,
+                                        speakReply = speakReply,
+                                        allowPluginExecution = isPluginServiceReq
+                                    )
+                                } catch (ce: kotlinx.coroutines.CancellationException) {
+                                    throw ce
+                                } catch (_: Exception) {
+                                    saveCloudUnavailableResponse(assistantMsg, settings, appStrings.cloudUnavailableMessage, startMs, speakReply)
+                                    modelLabel = settings.agentName
+                                }
+                            } else {
+                                saveCloudUnavailableResponse(assistantMsg, settings, appStrings.cloudUnavailableMessage, startMs, speakReply)
+                                modelLabel = settings.agentName
+                            }
+                        }
+                    }
+                    is HybridRouteDecision.UseLocal -> {
+                        modelLabel = decision.model.name
+                        chatDao.upsertMessage(assistantMsg.copy(modelLabel = modelLabel))
+                        try {
+                            executeLocalModelInference(
+                                model = decision.model,
+                                session = session,
+                                prompt = promptForModel,
+                                imgUri = imgUri,
+                                systemPrompt = localSystemPrompt,
+                                history = history,
+                                assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
+                                settings = settings,
+                                startMs = startMs,
+                                speakReply = speakReply,
+                                allowPluginExecution = isPluginServiceReq
+                            )
+                        } catch (ce: kotlinx.coroutines.CancellationException) {
+                            throw ce
+                        } catch (localErr: Exception) {
+                            val noCloudConnection = !HybridModelRouter.hasValidatedInternet(context) ||
+                                decision.hasConfiguredCloudButUnreachable ||
+                                currentUi.enabledCloudProviders.isEmpty()
+                            if (noCloudConnection) {
+                                saveCloudUnavailableResponse(assistantMsg, settings, appStrings.cloudUnavailableMessage, startMs, speakReply)
+                                modelLabel = settings.agentName
+                            } else {
+                                throw localErr
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (ce: kotlinx.coroutines.CancellationException) {
+            throw ce
+        } catch (e: Exception) {
+            val totalMs = System.currentTimeMillis() - startMs
+            chatDao.upsertMessage(
+                assistantMsg.copy(
+                    content = "Error: ${e.message ?: "Inference failed"}",
+                    modelLabel = modelLabel,
+                    isError = true,
+                    latencyMs = totalMs
+                )
+            )
+        } finally {
+            (chatDao.getSessionById(sessionId) ?: session)?.let { currentSession ->
+                val latestMessages = chatDao.getMessagesOnce(sessionId)
+                val updatedSession = ConversationMemoryHelper.updateSessionWithTopicSummary(
+                    session = currentSession,
+                    allMessages = latestMessages,
+                    modeName = mode.name,
+                    modelLabel = modelLabel
+                )
+                chatDao.upsertSession(updatedSession)
+            }
+            _localUi.update {
+                it.copy(
+                    isGenerating = false,
+                    streamingMessageId = null,
+                    imageGenerationMode = false,
+                    isOnline = HybridModelRouter.isNetworkConnected(context)
+                )
+            }
+        }
+    }
+
+    private suspend fun executeLocalModelInference(
+        model: LocalModelEntity,
+        session: ChatSessionEntity?,
+        prompt: String,
+        imgUri: Uri?,
+        systemPrompt: String,
+        history: List<ChatMessageEntity>,
+        assistantMsg: ChatMessageEntity,
+        settings: AppSettings,
+        startMs: Long,
+        speakReply: Boolean = false,
+        allowPluginExecution: Boolean = false
+    ) {
+        val baseCap = runCatching { ModelCapability.valueOf(model.capability) }
+            .getOrDefault(ModelCapability.CHAT)
+        val targetCap = when {
+            baseCap == ModelCapability.IMAGE -> ModelCapability.IMAGE
+            imgUri != null && model.supportsCapability(ModelCapability.VISION) -> ModelCapability.VISION
+            model.supportsCapability(ModelCapability.CHAT) -> ModelCapability.CHAT
+            else -> baseCap
+        }
+        val engineState = container.localInferenceEngine.state.value
+        val needsLoad = when (targetCap) {
+            ModelCapability.CHAT -> engineState.loadedChatModel?.id != model.id
+            ModelCapability.VISION -> engineState.loadedVisionModel?.id != model.id
+            ModelCapability.IMAGE -> engineState.loadedImageModel?.id != model.id
+            ModelCapability.AUDIO, ModelCapability.VOICE -> false
+        }
+        if (needsLoad) {
+            container.localInferenceEngine.loadModel(model, settings, forceCapability = targetCap).getOrThrow()
+        }
+
+        when {
+            targetCap == ModelCapability.IMAGE -> {
+                val imgPrompt = prompt.removePrefix("/imagine ").trim()
+                val path = container.localInferenceEngine.generateImageLocally(imgPrompt).getOrThrow()
+                val elapsed = System.currentTimeMillis() - startMs
+                chatDao.upsertMessage(
+                    assistantMsg.copy(
+                        content = "Generated local image for: **$imgPrompt**",
+                        generatedImagePath = path,
+                        latencyMs = elapsed
+                    )
+                )
+            }
+            imgUri != null && targetCap == ModelCapability.VISION -> {
+                val text = container.localInferenceEngine.analyzeImageLocally(
+                    imageUri = imgUri,
+                    prompt = prompt.ifBlank { "Describe this image in detail." }
+                ).getOrThrow()
+                val elapsed = System.currentTimeMillis() - startMs
+                chatDao.upsertMessage(
+                    assistantMsg.copy(content = ToolTagSanitizer.strip(text), latencyMs = elapsed)
+                )
+            }
+            else -> {
+                val contextBlock = ConversationMemoryHelper.buildLocalConversationContext(
+                    session = session,
+                    previousMessages = history.dropLast(1),
+                    settings = settings,
+                    currentUserPrompt = prompt
+                )
+                val tokenFlow = container.localInferenceEngine.streamChat(
+                    systemPrompt = systemPrompt,
+                    conversationContext = contextBlock,
+                    userPrompt = prompt,
+                    settings = settings
+                )
+                try {
+                    collectAndPersistStream(
+                        tokenFlow = tokenFlow,
+                        assistantMsg = assistantMsg,
+                        startMs = startMs,
+                        speakReply = speakReply,
+                        allowPluginExecution = allowPluginExecution,
+                        userPromptForLog = prompt
+                    )
+                } catch (emptyErr: IllegalStateException) {
+                    if (allowPluginExecution || emptyErr.message != "Empty model response") throw emptyErr
+                    // Retry once with lower temperature when the small model emitted only hallucinated tool tags
+                    val retryFlow = container.localInferenceEngine.streamChat(
+                        systemPrompt = systemPrompt,
+                        conversationContext = contextBlock,
+                        userPrompt = prompt,
+                        settings = settings.copy(temperature = settings.temperature.coerceAtMost(0.35f))
+                    )
+                    collectAndPersistStream(
+                        tokenFlow = retryFlow,
+                        assistantMsg = assistantMsg,
+                        startMs = startMs,
+                        speakReply = speakReply,
+                        allowPluginExecution = false,
+                        userPromptForLog = prompt
+                    )
+                }
+            }
+        }
+    }
+
+    private suspend fun saveCloudUnavailableResponse(
+        assistantMsg: ChatMessageEntity,
+        settings: AppSettings,
+        message: String,
+        startMs: Long,
+        speakReply: Boolean
+    ) {
+        val elapsed = System.currentTimeMillis() - startMs
+        chatDao.upsertMessage(
+            assistantMsg.copy(
+                content = message,
+                modelLabel = settings.agentName,
+                isError = false,
+                latencyMs = elapsed
+            )
+        )
+        if (speakReply || settings.agentEnabled) {
+            container.agentManager.speakAssistantReply(message, forceSpeak = true)
+        }
+    }
+
+    private suspend fun collectAndPersistStream(
+        tokenFlow: kotlinx.coroutines.flow.Flow<String>,
+        assistantMsg: ChatMessageEntity,
+        startMs: Long,
+        speakReply: Boolean = false,
+        allowPluginExecution: Boolean = true,
+        userPromptForLog: String = ""
+    ) {
+        val buffer = StringBuilder()
+        var chunkCount = 0
+        var lastDbFlush = 0L
+
+        tokenFlow.collect { delta ->
+            buffer.append(delta)
+            chunkCount++
+            val now = System.currentTimeMillis()
+            val elapsedSec = ((now - startMs).coerceAtLeast(1L)) / 1000f
+            val tps = chunkCount / elapsedSec
+            _localUi.update { it.copy(liveTokensPerSec = tps) }
+
+            if (now - lastDbFlush >= 90L && buffer.isNotBlank()) {
+                val preview = ToolTagSanitizer.strip(buffer.toString())
+                if (preview.isNotBlank()) {
+                    chatDao.upsertMessage(
+                        assistantMsg.copy(
+                            content = preview,
+                            tokensPerSec = tps,
+                            latencyMs = now - startMs,
+                            tokenCount = chunkCount
+                        )
+                    )
+                    lastDbFlush = now
+                }
+            }
+        }
+
+        val totalMs = System.currentTimeMillis() - startMs
+        val finalTps = chunkCount / (totalMs.coerceAtLeast(1L) / 1000f)
+        val settings = container.settingsStore.settings.first()
+        val rawContent = buffer.toString().trim()
+        if (rawContent.isBlank()) {
+            throw IllegalStateException("Empty model response")
+        }
+        val finalContent = if (allowPluginExecution) {
+            val (afterDevice, deviceAction) = container.devicePluginExecutor.executeToolTagsWithActions(rawContent, settings)
+            if (deviceAction != null) {
+                container.devicePluginExecutor.recordMediaAction(assistantMsg.id, deviceAction)
+            }
+            val afterEtecsa = container.etecsaPluginExecutor.executeToolTagsIfPresent(afterDevice, settings)
+            if (afterEtecsa != afterDevice &&
+                assistantMsg.sessionId != EtecsaPluginExecutor.ETECSA_CHAT_SESSION_ID
+            ) {
+                container.etecsaPluginExecutor.logServiceActionToEtecsaChat(
+                    userActionText = userPromptForLog,
+                    assistantResultText = afterEtecsa,
+                    toolUsed = "ETECSA_AI",
+                    settings = settings
+                )
+            }
+            val afterBanca = container.bancaRemotaPluginExecutor.executeToolTagsIfPresent(afterEtecsa, settings)
+            if (afterBanca != afterEtecsa &&
+                assistantMsg.sessionId != BancaRemotaPluginExecutor.BANCA_CHAT_SESSION_ID
+            ) {
+                container.bancaRemotaPluginExecutor.logServiceActionToBancaChat(
+                    userActionText = userPromptForLog,
+                    assistantResultText = afterBanca,
+                    toolUsed = "BANCA_AI",
+                    settings = settings
+                )
+            }
+            val afterGoogle = container.googleWorkspacePluginExecutor.executeToolTagsIfPresent(afterBanca, settings)
+            ToolTagSanitizer.strip(afterGoogle)
+                .ifBlank { throw IllegalStateException("Empty model response") }
+        } else {
+            ToolTagSanitizer.strip(rawContent)
+                .ifBlank { throw IllegalStateException("Empty model response") }
+        }
+        chatDao.upsertMessage(
+            assistantMsg.copy(
+                content = finalContent,
+                tokensPerSec = finalTps,
+                latencyMs = totalMs,
+                tokenCount = chunkCount
+            )
+        )
+        if (speakReply) {
+            container.agentManager.speakAssistantReply(finalContent, forceSpeak = true)
+        }
+    }
+
+    fun regenerateLastResponse() {
+        val current = uiState.value
+        val msgs = current.messages
+        val lastUser = msgs.lastOrNull { it.role == MessageRole.USER.name } ?: return
+        val sessionId = current.activeSession?.id ?: return
+        viewModelScope.launch {
+            chatDao.deleteMessagesFrom(sessionId, lastUser.timestamp + 1L)
+            sendMessage(lastUser.content)
+        }
+    }
+
+    fun exportActiveSessionMarkdown(): String {
+        val current = uiState.value
+        val title = current.activeSession?.title ?: "AsistenteAI Chat"
+        return buildString {
+            append("# ").append(title).append("\n\n")
+            current.messages.forEach { msg ->
+                val sender = if (msg.role == MessageRole.USER.name) "User" else "Assistant (${msg.modelLabel})"
+                append("### ").append(sender).append("\n")
+                append(msg.content).append("\n\n")
+            }
+        }
+    }
+
+    private suspend fun ensureSession(
+        firstPrompt: String,
+        mode: ExecutionMode,
+        settings: AppSettings,
+        overrideSystem: String?
+    ): String {
+        val existingId = _activeSessionId.value
+        if (existingId != null && chatDao.getSessionById(existingId) != null) return existingId
+
+        val newId = UUID.randomUUID().toString()
+        val title = firstPrompt.take(36).ifBlank { "New Private Chat" }
+        val modelLabel = resolveModelLabel(mode, uiState.value)
+        chatDao.upsertSession(
+            ChatSessionEntity(
+                id = newId,
+                title = title,
+                mode = mode.name,
+                modelName = modelLabel,
+                systemPrompt = overrideSystem ?: settings.defaultSystemPrompt
+            )
+        )
+        _activeSessionId.value = newId
+        return newId
+    }
+
+    private fun resolveModelLabel(mode: ExecutionMode, state: ChatUiState): String {
+        return state.agentName
+    }
+
+
+
+    fun selectBancaPersonalCard(card: BankCardEntry) {
+        viewModelScope.launch {
+            val settings = container.settingsStore.settings.first()
+            container.bancaRemotaPluginExecutor.ensureBancaChatSession(settings)
+            _activeSessionId.value = BancaRemotaPluginExecutor.BANCA_CHAT_SESSION_ID
+            val res = container.bancaRemotaPluginExecutor.selectPersonalCardForPendingOperation(card.id, settings)
+            container.bancaRemotaPluginExecutor.logServiceActionToBancaChat(
+                userActionText = "${card.alias} (${card.bank})",
+                assistantResultText = res.message,
+                toolUsed = res.toolUsed,
+                settings = settings
+            )
+        }
+    }
+
+    fun confirmBancaAlreadyAuthenticated() {
+        viewModelScope.launch {
+            val settings = container.settingsStore.settings.first()
+            val res = container.bancaRemotaPluginExecutor.confirmAlreadyAuthenticatedAndExecute(settings)
+            if (res.handled && res.message.isNotBlank()) {
+                container.bancaRemotaPluginExecutor.logServiceActionToBancaChat(
+                    userActionText = "",
+                    assistantResultText = res.message,
+                    toolUsed = res.toolUsed,
+                    settings = settings
+                )
+            }
+        }
+    }
+
+    fun cancelBancaWorkflow() {
+        container.bancaRemotaPluginExecutor.cancelPendingWorkflow()
+    }
+
+    fun playMediaItem(item: MediaFileMatch) {
+        viewModelScope.launch {
+            val settings = container.settingsStore.settings.first()
+            val isEs = settings.languageCode.lowercase().startsWith("es")
+            val result = container.devicePluginExecutor.openMediaExternally(item, isEs)
+            if (result.message.isNotBlank()) {
+                _localUi.update { it.copy(statusNotice = result.message) }
+            }
+        }
+    }
+
+    fun openYouTubeSearch(query: String) {
+        viewModelScope.launch {
+            val settings = container.settingsStore.settings.first()
+            val isEs = settings.languageCode.lowercase().startsWith("es")
+            val result = container.devicePluginExecutor.openYouTubeSearch(query, isEs)
+            if (result.message.isNotBlank()) {
+                _localUi.update { it.copy(statusNotice = result.message) }
+            }
+        }
+    }
+
+    fun toggleFlashlight() {
+        viewModelScope.launch {
+            val settings = container.settingsStore.settings.first()
+            val isEs = settings.languageCode.lowercase().startsWith("es")
+            val result = container.devicePluginExecutor.toggleFlashlight(isEs)
+            if (result.message.isNotBlank()) {
+                _localUi.update { it.copy(statusNotice = result.message) }
+            }
+        }
+    }
+
+    fun openConnectivityPanel() {
+        viewModelScope.launch {
+            val settings = container.settingsStore.settings.first()
+            val isEs = settings.languageCode.lowercase().startsWith("es")
+            val result = container.devicePluginExecutor.openConnectivityPanel(isEs)
+            if (result.message.isNotBlank()) {
+                _localUi.update { it.copy(statusNotice = result.message) }
+            }
+        }
+    }
+
+    fun openAppByName(name: String) {
+        viewModelScope.launch {
+            val settings = container.settingsStore.settings.first()
+            val isEs = settings.languageCode.lowercase().startsWith("es")
+            val result = container.devicePluginExecutor.openAppByName(name, isEs)
+            if (result.message.isNotBlank()) {
+                _localUi.update { it.copy(statusNotice = result.message) }
+            }
+        }
+    }
+
+    class Factory(
+        private val context: Context,
+        private val container: AppContainer
+    ) : ViewModelProvider.Factory {
+        @Suppress("UNCHECKED_CAST")
+        override fun <T : ViewModel> create(modelClass: Class<T>): T {
+            return ChatViewModel(context, container) as T
+        }
+    }
+}
