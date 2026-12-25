@@ -1293,7 +1293,7 @@ class ChatViewModel(
                                 modelLabel = decision.model.name
                                 chatDao.upsertMessage(assistantMsg.copy(modelLabel = modelLabel))
                                 try {
-                                    executeLocalModelInference(
+                                    val fallbackReply = executeLocalModelInference(
                                         model = decision.model,
                                         session = session,
                                         prompt = promptForModel,
@@ -1303,9 +1303,18 @@ class ChatViewModel(
                                         assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
                                         settings = settings,
                                         startMs = startMs,
-                                        speakReply = speakReply,
+                                        speakReply = speakReply && exportRequest == null,
                                         allowPluginExecution = isPluginServiceReq
                                     )
+                                    if (exportRequest != null && fallbackReply.isNotBlank()) {
+                                        attachGeneratedDocument(
+                                            exportRequest = exportRequest,
+                                            rawReply = fallbackReply,
+                                            assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
+                                            startMs = startMs,
+                                            speakReply = speakReply
+                                        )
+                                    }
                                 } catch (ce2: kotlinx.coroutines.CancellationException) {
                                     throw ce2
                                 } catch (_: Exception) {

@@ -252,8 +252,9 @@ fun ChatScreen(
             }
             val opened = runCatching { context.startActivity(viewIntent) }.isSuccess
             if (!opened) {
+                val label = DocumentExportHelper.formatLabelForFileName(name)
                 scope.launch {
-                    snackbarHostState.showSnackbar("No hay una app instalada para abrir .$mime. Usa Guardar o Compartir.")
+                    snackbarHostState.showSnackbar("No hay una app instalada para abrir archivos $label. Usa Guardar o Compartir.")
                 }
             }
         }

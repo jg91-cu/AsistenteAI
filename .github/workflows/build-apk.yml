@@ -48,6 +48,8 @@ jobs:
             keytool -list -keystore "${GITHUB_WORKSPACE}/my-upload-key.jks" -storepass:env STORE_PASSWORD | grep -E "PrivateKeyEntry|trustedCertEntry" || true
             exit 1
           fi
+          echo "=== Certificado público del keystore (sin contraseñas) ==="
+          keytool -list -v -keystore "${GITHUB_WORKSPACE}/my-upload-key.jks" -storepass:env STORE_PASSWORD -alias "upload" | grep -E "Alias name:|Owner:|Issuer:|Valid from:|Signature algorithm name:|Subject Public Key Algorithm:|SHA256:" || true
 
       - name: Make gradlew executable
         run: chmod +x gradlew
@@ -91,39 +93,39 @@ jobs:
             exit 1
           fi
 
-          VERIFY_OUT=$("$APKSIGNER" verify --min-sdk-version 21 --verbose "$APK_SRC" 2>&1 || true)
-          echo "$VERIFY_OUT"
-          if echo "$VERIFY_OUT" | grep -q "Verified using v1 scheme (JAR signing): true" && \
-             echo "$VERIFY_OUT" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true" && \
-             echo "$VERIFY_OUT" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true"; then
-            echo "El APK ya cuenta con firmas válidas v1 + v2 + v3."
-            cp "$APK_SRC" "${GITHUB_WORKSPACE}/AsistenteAI.apk"
+          rm -f "${GITHUB_WORKSPACE}/aligned.apk" "${GITHUB_WORKSPACE}/AsistenteAI.apk" "${GITHUB_WORKSPACE}/AsistenteAI.apk.idsig"
+          echo "Alineando (16 KB) y firmando APK con v1 (CERT) + v2 + v3..."
+          if "$ZIPALIGN" -c -P 16 4 "$APK_SRC" >/dev/null 2>&1; then
+            SIGN_INPUT="$APK_SRC"
           else
-            echo "Firmando APK con v1 + v2 + v3 para compatibilidad completa (Vivo/Android)..."
-            rm -f "${GITHUB_WORKSPACE}/aligned.apk" "${GITHUB_WORKSPACE}/AsistenteAI.apk"
-            if "$ZIPALIGN" -c -p 4 "$APK_SRC" >/dev/null 2>&1; then
-              SIGN_INPUT="$APK_SRC"
-            else
-              "$ZIPALIGN" -p -f 4 "$APK_SRC" "${GITHUB_WORKSPACE}/aligned.apk"
-              SIGN_INPUT="${GITHUB_WORKSPACE}/aligned.apk"
-            fi
-            "$APKSIGNER" sign \
-              --ks "$KEYSTORE_PATH" \
-              --ks-key-alias "upload" \
-              --ks-pass "env:STORE_PASSWORD" \
-              --key-pass "env:KEY_PASSWORD" \
-              --v1-signing-enabled true \
-              --v2-signing-enabled true \
-              --v3-signing-enabled true \
-              --out "${GITHUB_WORKSPACE}/AsistenteAI.apk" \
-              "$SIGN_INPUT"
-            rm -f "${GITHUB_WORKSPACE}/aligned.apk"
+            "$ZIPALIGN" -P 16 -f 4 "$APK_SRC" "${GITHUB_WORKSPACE}/aligned.apk"
+            SIGN_INPUT="${GITHUB_WORKSPACE}/aligned.apk"
           fi
+          "$APKSIGNER" sign \
+            --ks "$KEYSTORE_PATH" \
+            --ks-key-alias "upload" \
+            --ks-pass "env:STORE_PASSWORD" \
+            --key-pass "env:KEY_PASSWORD" \
+            --v1-signer-name CERT \
+            --min-sdk-version 21 \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --v4-signing-enabled false \
+            --out "${GITHUB_WORKSPACE}/AsistenteAI.apk" \
+            "$SIGN_INPUT"
+          rm -f "${GITHUB_WORKSPACE}/aligned.apk"
 
+          echo "=== Verificación apksigner (v1 + v2 + v3) ==="
           FINAL_VERIFY=$("$APKSIGNER" verify --min-sdk-version 21 --verbose --print-certs "${GITHUB_WORKSPACE}/AsistenteAI.apk" 2>&1)
-          echo "$FINAL_VERIFY"
+          echo "$FINAL_VERIFY" | grep -v "^WARNING:"
           echo "$FINAL_VERIFY" | grep -q "Verified using v1 scheme (JAR signing): true"
           echo "$FINAL_VERIFY" | grep -q "Verified using v2 scheme (APK Signature Scheme v2): true"
+          echo "$FINAL_VERIFY" | grep -q "Verified using v3 scheme (APK Signature Scheme v3): true"
+          echo "=== Verificación zipalign 16 KB ==="
+          "$ZIPALIGN" -c -P 16 4 "${GITHUB_WORKSPACE}/AsistenteAI.apk"
+          echo "=== Verificación jarsigner ==="
+          jarsigner -verify "${GITHUB_WORKSPACE}/AsistenteAI.apk" | head -n 5
 
       - name: Generate release notes and version.json from sync commits
         run: |
