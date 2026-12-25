@@ -24,6 +24,23 @@ data class EtecsaSpecialNumber(
 )
 
 @Serializable
+data class EtecsaUssdEntry(
+    val id: String,
+    val code: String,
+    val functionName: String,
+    val category: String = "custom"
+)
+
+@Serializable
+data class BancaUssdEntry(
+    val id: String,
+    val code: String,
+    val functionName: String,
+    val keyword: String = "",
+    val category: String = "custom"
+)
+
+@Serializable
 data class BankCardEntry(
     val id: String,
     val alias: String,
@@ -88,11 +105,16 @@ data class AppSettings(
     val googleCalendarEnabled: Boolean = true,
     val etecsaPluginEnabled: Boolean = false,
     val etecsaMyNumber: String = "",
+    val etecsaTransferPin: String = "",
     val etecsaSpecialNumbers: List<EtecsaSpecialNumber> = emptyList(),
+    val etecsaUssdCodes: List<EtecsaUssdEntry> = emptyList(),
+    val etecsaUssdCustomized: Boolean = false,
     val bancaPluginEnabled: Boolean = false,
     val bancaSelectedBank: String = "BANMET",
     val bancaPersonalCards: List<BankCardEntry> = emptyList(),
     val bancaTrustedCards: List<BankCardEntry> = emptyList(),
+    val bancaUssdCodes: List<BancaUssdEntry> = emptyList(),
+    val bancaUssdCustomized: Boolean = false,
     val allowIncompatibleModels: Boolean = false,
     val autoWebSearchEnabled: Boolean = false,
     val cloudProxyEnabled: Boolean = false
@@ -158,11 +180,16 @@ class SettingsStore(private val context: Context) {
         val GOOGLE_CALENDAR_ENABLED = booleanPreferencesKey("google_calendar_enabled")
         val ETECSA_PLUGIN_ENABLED = booleanPreferencesKey("etecsa_plugin_enabled")
         val ETECSA_MY_NUMBER = stringPreferencesKey("etecsa_my_number")
+        val ETECSA_TRANSFER_PIN = stringPreferencesKey("etecsa_transfer_pin")
         val ETECSA_SPECIAL_NUMBERS_JSON = stringPreferencesKey("etecsa_special_numbers_json")
+        val ETECSA_USSD_CODES_JSON = stringPreferencesKey("etecsa_ussd_codes_json")
+        val ETECSA_USSD_CUSTOMIZED = booleanPreferencesKey("etecsa_ussd_customized")
         val BANCA_PLUGIN_ENABLED = booleanPreferencesKey("banca_plugin_enabled")
         val BANCA_SELECTED_BANK = stringPreferencesKey("banca_selected_bank")
         val BANCA_PERSONAL_CARDS_JSON = stringPreferencesKey("banca_personal_cards_json")
         val BANCA_TRUSTED_CARDS_JSON = stringPreferencesKey("banca_trusted_cards_json")
+        val BANCA_USSD_CODES_JSON = stringPreferencesKey("banca_ussd_codes_json")
+        val BANCA_USSD_CUSTOMIZED = booleanPreferencesKey("banca_ussd_customized")
         val ALLOW_INCOMPATIBLE_MODELS = booleanPreferencesKey("allow_incompatible_models")
         val AUTO_WEB_SEARCH_ENABLED = booleanPreferencesKey("auto_web_search_enabled")
         val CLOUD_PROXY_ENABLED = booleanPreferencesKey("cloud_proxy_enabled")
@@ -182,6 +209,20 @@ class SettingsStore(private val context: Context) {
         return runCatching { Json.decodeFromString<List<EtecsaSpecialNumber>>(raw) }
             .getOrDefault(emptyList())
             .filter { it.alias.isNotBlank() && it.phoneNumber.isNotBlank() }
+    }
+
+    private fun decodeUssdCodes(raw: String?): List<EtecsaUssdEntry> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching { Json.decodeFromString<List<EtecsaUssdEntry>>(raw) }
+            .getOrDefault(emptyList())
+            .filter { it.code.isNotBlank() && it.functionName.isNotBlank() }
+    }
+
+    private fun decodeBancaUssdCodes(raw: String?): List<BancaUssdEntry> {
+        if (raw.isNullOrBlank()) return emptyList()
+        return runCatching { Json.decodeFromString<List<BancaUssdEntry>>(raw) }
+            .getOrDefault(emptyList())
+            .filter { it.code.isNotBlank() && it.functionName.isNotBlank() }
     }
 
     private fun decodeBankCards(raw: String?): List<BankCardEntry> {
@@ -279,11 +320,16 @@ class SettingsStore(private val context: Context) {
             googleCalendarEnabled = prefs[Keys.GOOGLE_CALENDAR_ENABLED] ?: true,
             etecsaPluginEnabled = prefs[Keys.ETECSA_PLUGIN_ENABLED] ?: false,
             etecsaMyNumber = prefs[Keys.ETECSA_MY_NUMBER] ?: "",
+            etecsaTransferPin = prefs[Keys.ETECSA_TRANSFER_PIN] ?: "",
             etecsaSpecialNumbers = decodeSpecialNumbers(prefs[Keys.ETECSA_SPECIAL_NUMBERS_JSON]),
+            etecsaUssdCodes = decodeUssdCodes(prefs[Keys.ETECSA_USSD_CODES_JSON]),
+            etecsaUssdCustomized = prefs[Keys.ETECSA_USSD_CUSTOMIZED] ?: false,
             bancaPluginEnabled = prefs[Keys.BANCA_PLUGIN_ENABLED] ?: false,
             bancaSelectedBank = prefs[Keys.BANCA_SELECTED_BANK]?.takeIf { it.isNotBlank() } ?: "BANMET",
             bancaPersonalCards = decodeBankCards(prefs[Keys.BANCA_PERSONAL_CARDS_JSON]),
             bancaTrustedCards = decodeBankCards(prefs[Keys.BANCA_TRUSTED_CARDS_JSON]),
+            bancaUssdCodes = decodeBancaUssdCodes(prefs[Keys.BANCA_USSD_CODES_JSON]),
+            bancaUssdCustomized = prefs[Keys.BANCA_USSD_CUSTOMIZED] ?: false,
             allowIncompatibleModels = prefs[Keys.ALLOW_INCOMPATIBLE_MODELS] ?: false,
             autoWebSearchEnabled = prefs[Keys.AUTO_WEB_SEARCH_ENABLED] ?: false,
             cloudProxyEnabled = prefs[Keys.CLOUD_PROXY_ENABLED] ?: false
@@ -359,11 +405,16 @@ class SettingsStore(private val context: Context) {
                 googleCalendarEnabled = prefs[Keys.GOOGLE_CALENDAR_ENABLED] ?: true,
                 etecsaPluginEnabled = prefs[Keys.ETECSA_PLUGIN_ENABLED] ?: false,
                 etecsaMyNumber = prefs[Keys.ETECSA_MY_NUMBER] ?: "",
+                etecsaTransferPin = prefs[Keys.ETECSA_TRANSFER_PIN] ?: "",
                 etecsaSpecialNumbers = decodeSpecialNumbers(prefs[Keys.ETECSA_SPECIAL_NUMBERS_JSON]),
+                etecsaUssdCodes = decodeUssdCodes(prefs[Keys.ETECSA_USSD_CODES_JSON]),
+                etecsaUssdCustomized = prefs[Keys.ETECSA_USSD_CUSTOMIZED] ?: false,
                 bancaPluginEnabled = prefs[Keys.BANCA_PLUGIN_ENABLED] ?: false,
                 bancaSelectedBank = prefs[Keys.BANCA_SELECTED_BANK]?.takeIf { it.isNotBlank() } ?: "BANMET",
                 bancaPersonalCards = decodeBankCards(prefs[Keys.BANCA_PERSONAL_CARDS_JSON]),
                 bancaTrustedCards = decodeBankCards(prefs[Keys.BANCA_TRUSTED_CARDS_JSON]),
+                bancaUssdCodes = decodeBancaUssdCodes(prefs[Keys.BANCA_USSD_CODES_JSON]),
+                bancaUssdCustomized = prefs[Keys.BANCA_USSD_CUSTOMIZED] ?: false,
                 allowIncompatibleModels = prefs[Keys.ALLOW_INCOMPATIBLE_MODELS] ?: false,
                 autoWebSearchEnabled = prefs[Keys.AUTO_WEB_SEARCH_ENABLED] ?: false,
                 cloudProxyEnabled = prefs[Keys.CLOUD_PROXY_ENABLED] ?: false
@@ -419,6 +470,7 @@ class SettingsStore(private val context: Context) {
             prefs[Keys.GOOGLE_CALENDAR_ENABLED] = updated.googleCalendarEnabled
             prefs[Keys.ETECSA_PLUGIN_ENABLED] = updated.etecsaPluginEnabled
             prefs[Keys.ETECSA_MY_NUMBER] = updated.etecsaMyNumber.trim()
+            prefs[Keys.ETECSA_TRANSFER_PIN] = updated.etecsaTransferPin.filter { it.isDigit() }.take(4)
             prefs[Keys.ETECSA_SPECIAL_NUMBERS_JSON] = Json.encodeToString(
                 updated.etecsaSpecialNumbers
                     .map {
@@ -429,6 +481,18 @@ class SettingsStore(private val context: Context) {
                     }
                     .filter { it.alias.isNotBlank() && it.phoneNumber.isNotBlank() }
             )
+            prefs[Keys.ETECSA_USSD_CODES_JSON] = Json.encodeToString(
+                updated.etecsaUssdCodes
+                    .map {
+                        it.copy(
+                            code = it.code.trim(),
+                            functionName = it.functionName.trim(),
+                            category = it.category.trim().ifBlank { "custom" }
+                        )
+                    }
+                    .filter { it.code.isNotBlank() && it.functionName.isNotBlank() }
+            )
+            prefs[Keys.ETECSA_USSD_CUSTOMIZED] = updated.etecsaUssdCustomized
             prefs[Keys.BANCA_PLUGIN_ENABLED] = updated.bancaPluginEnabled
             prefs[Keys.BANCA_SELECTED_BANK] = updated.bancaSelectedBank.ifBlank { "BANMET" }
             prefs[Keys.BANCA_PERSONAL_CARDS_JSON] = Json.encodeToString(
@@ -453,6 +517,19 @@ class SettingsStore(private val context: Context) {
                     }
                     .filter { it.alias.isNotBlank() && it.cardNumber.isNotBlank() }
             )
+            prefs[Keys.BANCA_USSD_CODES_JSON] = Json.encodeToString(
+                updated.bancaUssdCodes
+                    .map {
+                        it.copy(
+                            code = it.code.trim(),
+                            functionName = it.functionName.trim(),
+                            keyword = it.keyword.trim(),
+                            category = it.category.trim().ifBlank { "custom" }
+                        )
+                    }
+                    .filter { it.code.isNotBlank() && it.functionName.isNotBlank() }
+            )
+            prefs[Keys.BANCA_USSD_CUSTOMIZED] = updated.bancaUssdCustomized
             prefs[Keys.ALLOW_INCOMPATIBLE_MODELS] = updated.allowIncompatibleModels
             prefs[Keys.AUTO_WEB_SEARCH_ENABLED] = updated.autoWebSearchEnabled
             prefs[Keys.CLOUD_PROXY_ENABLED] = updated.cloudProxyEnabled

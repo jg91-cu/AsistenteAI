@@ -9,21 +9,27 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.border
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.outlined.Info
 import androidx.compose.material.icons.rounded.AccountBalance
 import androidx.compose.material.icons.rounded.AccountCircle
 import androidx.compose.material.icons.rounded.Add
@@ -43,11 +49,11 @@ import androidx.compose.material.icons.rounded.LocationOn
 import androidx.compose.material.icons.rounded.Mail
 import androidx.compose.material.icons.rounded.Phone
 import androidx.compose.material.icons.rounded.Send
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
@@ -56,11 +62,16 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -76,16 +87,17 @@ import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.example.data.prefs.BancaUssdEntry
 import com.example.data.prefs.BankCardEntry
 import com.example.data.prefs.EtecsaSpecialNumber
+import com.example.data.prefs.EtecsaUssdEntry
 import com.example.data.prefs.SearchFolderEntry
 import com.example.engine.BancaRemotaPluginExecutor
-import com.example.engine.EtecsaPluginExecutor
 import com.example.ui.i18n.LocalAppStrings
 
-@OptIn(ExperimentalLayoutApi::class)
+@OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
-fun PluginsDialog(
+fun PluginsScreen(
     googlePluginEnabled: Boolean,
     googleClientId: String,
     googleClientSecret: String,
@@ -110,11 +122,17 @@ fun PluginsDialog(
     cubaCarrierLabel: String,
     etecsaPluginEnabled: Boolean,
     etecsaMyNumber: String,
+    etecsaTransferPin: String,
     etecsaSpecialNumbers: List<EtecsaSpecialNumber>,
+    etecsaUssdCodes: List<EtecsaUssdEntry>,
     onToggleEtecsaPlugin: (Boolean) -> Unit,
     onSaveEtecsaMyNumber: (String) -> Unit,
+    onSaveEtecsaTransferPin: (String) -> Unit,
     onAddEtecsaSpecialNumber: (String, String) -> Unit,
     onRemoveEtecsaSpecialNumber: (String) -> Unit,
+    onSaveEtecsaUssdCode: (String?, String, String, String) -> Unit,
+    onDeleteEtecsaUssdCode: (String) -> Unit,
+    onRestoreDefaultEtecsaUssdCodes: () -> Unit,
     onLaunchEtecsaUssd: (String, String) -> Unit,
     onOpenEtecsaChat: () -> Unit,
     onRefreshCubaDetection: () -> Unit,
@@ -122,20 +140,41 @@ fun PluginsDialog(
     bancaSelectedBank: String,
     bancaPersonalCards: List<BankCardEntry>,
     bancaTrustedCards: List<BankCardEntry>,
+    bancaUssdCodes: List<BancaUssdEntry>,
     onToggleBancaPlugin: (Boolean) -> Unit,
     onSetBancaSelectedBank: (String) -> Unit,
     onAddBancaPersonalCard: (String, String, String) -> Unit,
     onRemoveBancaPersonalCard: (String) -> Unit,
     onAddBancaTrustedCard: (String, String, String) -> Unit,
     onRemoveBancaTrustedCard: (String) -> Unit,
+    onSaveBancaUssdCode: (String?, String, String, String, String) -> Unit,
+    onDeleteBancaUssdCode: (String) -> Unit,
+    onRestoreDefaultBancaUssdCodes: () -> Unit,
     onLaunchBancaUssd: (String, String) -> Unit,
     onCheckBancaCardBalance: (BankCardEntry) -> Unit,
     onOpenBancaChat: () -> Unit,
+    snackbarMessage: String? = null,
+    onClearSnackbar: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val strings = LocalAppStrings.current
     val context = LocalContext.current
+    val snackbarHostState = remember { SnackbarHostState() }
+    val isEsUi = remember(strings.googlePluginTitle) {
+        strings.googlePluginTitle == "Plugin de Google" ||
+            java.util.Locale.getDefault().language.lowercase().startsWith("es")
+    }
     var permRefreshTick by remember { mutableIntStateOf(0) }
+    var showGoogleInfoDialog by remember { mutableStateOf(false) }
+    var showEtecsaUssdEditor by remember { mutableStateOf(false) }
+    var showBancaUssdEditor by remember { mutableStateOf(false) }
+
+    LaunchedEffect(snackbarMessage) {
+        if (!snackbarMessage.isNullOrBlank()) {
+            snackbarHostState.showSnackbar(snackbarMessage)
+            onClearSnackbar()
+        }
+    }
 
     var draftClientId by remember(googleClientId) { mutableStateOf(googleClientId) }
     var draftClientSecret by remember(googleClientSecret) { mutableStateOf(googleClientSecret) }
@@ -147,9 +186,7 @@ fun PluginsDialog(
     }
     var draftSpecialAlias by remember { mutableStateOf("") }
     var draftSpecialPhone by remember { mutableStateOf("") }
-    var draftTransferDest by remember { mutableStateOf("") }
-    var draftTransferAmount by remember { mutableStateOf("") }
-    var draftTransferPin by remember { mutableStateOf("") }
+    var draftTransferPin by remember(etecsaTransferPin) { mutableStateOf(etecsaTransferPin) }
 
     var draftPersonalCardAlias by remember { mutableStateOf("") }
     var draftPersonalCardNumber by remember { mutableStateOf("") }
@@ -211,32 +248,58 @@ fun PluginsDialog(
         }
     }
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = {
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Extension,
-                    contentDescription = null,
-                    tint = MaterialTheme.colorScheme.primary
-                )
-                Text(
-                    text = strings.pluginsTitle,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        },
-        text = {
+    Scaffold(
+        modifier = Modifier
+            .fillMaxSize()
+            .testTag("plugins_fullscreen_page"),
+        snackbarHost = { SnackbarHost(snackbarHostState) },
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    IconButton(
+                        onClick = onDismiss,
+                        modifier = Modifier.testTag("plugins_back_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            contentDescription = if (isEsUi) "Volver" else "Back"
+                        )
+                    }
+                },
+                title = {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Extension,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                        Text(
+                            text = strings.pluginsTitle,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+            )
+        }
+    ) { innerPadding ->
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding)
+                .imePadding(),
+            contentAlignment = Alignment.TopCenter
+        ) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .heightIn(max = 480.dp)
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
+                    .widthIn(max = 720.dp)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 Text(
                     text = strings.pluginsSubtitle,
@@ -295,6 +358,21 @@ fun PluginsDialog(
                                     } else {
                                         MaterialTheme.colorScheme.onSurfaceVariant
                                     }
+                                )
+                            }
+                            IconButton(
+                                onClick = { showGoogleInfoDialog = true },
+                                modifier = Modifier.testTag("google_plugin_info_btn")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Outlined.Info,
+                                    contentDescription = if (isEsUi) {
+                                        "Cómo obtener los datos de Google"
+                                    } else {
+                                        "How to get Google credentials"
+                                    },
+                                    tint = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(22.dp)
                                 )
                             }
                             Switch(
@@ -740,95 +818,52 @@ fun PluginsDialog(
                                         }
                                     }
 
-                                    // Registered ETECSA USSD Codes
+                                    // ETECSA USSD Codes -> Single "Editar USSD" button
+                                    FilledTonalButton(
+                                        onClick = { showEtecsaUssdEditor = true },
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("etecsa_edit_ussd_btn")
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Dialpad,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.size(8.dp))
+                                        Text(
+                                            text = if (isEs) "Editar USSD" else "Edit USSD",
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(50),
+                                            color = MaterialTheme.colorScheme.primaryContainer
+                                        ) {
+                                            Text(
+                                                text = etecsaUssdCodes.size.toString(),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                            )
+                                        }
+                                    }
+
+                                    // Clave de Transferir saldo (saved PIN used automatically when transferring via chat)
                                     Text(
-                                        text = strings.etecsaUssdSectionTitle,
+                                        text = if (isEs) "Clave de Transferir saldo" else "Transfer Balance PIN",
                                         style = MaterialTheme.typography.labelLarge
                                     )
                                     Text(
-                                        text = strings.etecsaCheckBalanceLabel,
+                                        text = if (isEs) {
+                                            "Se guarda en tu dispositivo y se usa automáticamente al pedir transferir saldo en el chat."
+                                        } else {
+                                            "Saved on your device and used automatically when you ask to transfer balance in chat."
+                                        },
                                         style = MaterialTheme.typography.labelSmall,
                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                     )
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        EtecsaPluginExecutor.REGISTERED_USSD_CODES
-                                            .filter { it.category == "balance" }
-                                            .forEach { shortcut ->
-                                                val label = if (isEs) shortcut.titleEs else shortcut.titleEn
-                                                AssistChip(
-                                                    onClick = { onLaunchEtecsaUssd(shortcut.code, label) },
-                                                    leadingIcon = {
-                                                        Icon(
-                                                            Icons.Rounded.Dialpad,
-                                                            contentDescription = null,
-                                                            modifier = Modifier.size(16.dp)
-                                                        )
-                                                    },
-                                                    label = { Text("${shortcut.code} • $label", style = MaterialTheme.typography.labelSmall) }
-                                                )
-                                            }
-                                    }
-
-                                    Text(
-                                        text = strings.etecsaDataPlansLabel,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        EtecsaPluginExecutor.REGISTERED_USSD_CODES
-                                            .filter { it.category == "plans" }
-                                            .forEach { shortcut ->
-                                                val label = if (isEs) shortcut.titleEs else shortcut.titleEn
-                                                AssistChip(
-                                                    onClick = { onLaunchEtecsaUssd(shortcut.code, label) },
-                                                    leadingIcon = {
-                                                        Icon(
-                                                            Icons.Rounded.Dialpad,
-                                                            contentDescription = null,
-                                                            modifier = Modifier.size(16.dp)
-                                                        )
-                                                    },
-                                                    label = { Text("${shortcut.code} • $label", style = MaterialTheme.typography.labelSmall) }
-                                                )
-                                            }
-                                    }
-
-                                    // Transfer Balance Builder (*234*1*num*pin*amount#)
-                                    Text(
-                                        text = strings.etecsaTransferSectionLabel,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                                    ) {
-                                        OutlinedTextField(
-                                            value = draftTransferDest,
-                                            onValueChange = { draftTransferDest = it },
-                                            label = { Text(strings.etecsaTransferRecipientHint) },
-                                            singleLine = true,
-                                            modifier = Modifier
-                                                .weight(1.3f)
-                                                .testTag("etecsa_transfer_dest_input")
-                                        )
-                                        OutlinedTextField(
-                                            value = draftTransferAmount,
-                                            onValueChange = { draftTransferAmount = it.filter { c -> c.isDigit() } },
-                                            label = { Text(strings.etecsaTransferAmountHint) },
-                                            singleLine = true,
-                                            keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
-                                            modifier = Modifier
-                                                .weight(0.9f)
-                                                .testTag("etecsa_transfer_amount_input")
-                                        )
-                                    }
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         verticalAlignment = Alignment.CenterVertically,
@@ -845,37 +880,32 @@ fun PluginsDialog(
                                                 .weight(1f)
                                                 .testTag("etecsa_transfer_pin_input")
                                         )
-                                        val transferDestClean = draftTransferDest.trim()
-                                        val resolvedSpecial = etecsaSpecialNumbers.firstOrNull {
-                                            it.alias.equals(transferDestClean, ignoreCase = true)
-                                        }
-                                        val rawDigits = (resolvedSpecial?.phoneNumber ?: transferDestClean)
-                                            .filter { it.isDigit() }
-                                        val cuban8 = when {
-                                            rawDigits.startsWith("0053") && rawDigits.length >= 12 -> rawDigits.drop(4)
-                                            rawDigits.startsWith("53") && rawDigits.length == 10 -> rawDigits.drop(2)
-                                            rawDigits.length == 8 -> rawDigits
-                                            else -> ""
-                                        }
-                                        val canDirectTransfer = cuban8.length == 8 &&
-                                            draftTransferAmount.isNotBlank() &&
-                                            draftTransferPin.length == 4
-                                        Button(
-                                            onClick = {
-                                                val code = if (canDirectTransfer) {
-                                                    "*234*1*$cuban8*$draftTransferPin*$draftTransferAmount#"
-                                                } else {
-                                                    "*234#"
-                                                }
-                                                onLaunchEtecsaUssd(code, strings.etecsaTransferSectionLabel)
-                                            },
-                                            modifier = Modifier.testTag("etecsa_transfer_ussd_btn")
+                                        FilledTonalButton(
+                                            onClick = { onSaveEtecsaTransferPin(draftTransferPin) },
+                                            enabled = draftTransferPin.isEmpty() || draftTransferPin.length == 4,
+                                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                                            modifier = Modifier
+                                                .heightIn(min = 48.dp)
+                                                .testTag("etecsa_save_transfer_pin_btn")
                                         ) {
-                                            Icon(Icons.Rounded.Send, contentDescription = null, modifier = Modifier.size(16.dp))
-                                            Spacer(modifier = Modifier.size(6.dp))
+                                            Text(strings.etecsaSaveNumberBtn)
+                                        }
+                                    }
+                                    if (etecsaTransferPin.length == 4) {
+                                        Row(
+                                            verticalAlignment = Alignment.CenterVertically,
+                                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.CheckCircle,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.secondary,
+                                                modifier = Modifier.size(14.dp)
+                                            )
                                             Text(
-                                                text = if (canDirectTransfer) "*234*1*" else "*234#",
-                                                maxLines = 1
+                                                text = if (isEs) "Clave guardada (4 dígitos)" else "PIN saved (4 digits)",
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.secondary
                                             )
                                         }
                                     }
@@ -961,19 +991,6 @@ fun PluginsDialog(
                                                                 text = entry.phoneNumber,
                                                                 style = MaterialTheme.typography.bodySmall,
                                                                 color = MaterialTheme.colorScheme.onSurfaceVariant
-                                                            )
-                                                        }
-                                                        IconButton(
-                                                            onClick = {
-                                                                draftTransferDest = entry.alias
-                                                            },
-                                                            modifier = Modifier.size(48.dp)
-                                                        ) {
-                                                            Icon(
-                                                                Icons.Rounded.Send,
-                                                                contentDescription = strings.etecsaTransferBtn,
-                                                                modifier = Modifier.size(18.dp),
-                                                                tint = MaterialTheme.colorScheme.primary
                                                             )
                                                         }
                                                         IconButton(
@@ -1136,27 +1153,34 @@ fun PluginsDialog(
                                         }
                                     }
 
-                                    // Registered Bank USSD Codes
-                                    Text(
-                                        text = strings.bancaUssdSectionTitle,
-                                        style = MaterialTheme.typography.labelLarge
-                                    )
-                                    FlowRow(
-                                        horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                                    // Bank USSD Codes -> Single "Editar USSD Bancarios" button
+                                    FilledTonalButton(
+                                        onClick = { showBancaUssdEditor = true },
+                                        contentPadding = PaddingValues(horizontal = 14.dp, vertical = 10.dp),
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(min = 48.dp)
+                                            .testTag("banca_edit_ussd_btn")
                                     ) {
-                                        BancaRemotaPluginExecutor.REGISTERED_BANK_USSD_CODES.forEach { shortcut ->
-                                            val label = if (isEs) shortcut.titleEs else shortcut.titleEn
-                                            AssistChip(
-                                                onClick = { onLaunchBancaUssd(shortcut.code, label) },
-                                                leadingIcon = {
-                                                    Icon(
-                                                        Icons.Rounded.Dialpad,
-                                                        contentDescription = null,
-                                                        modifier = Modifier.size(16.dp)
-                                                    )
-                                                },
-                                                label = { Text("${shortcut.code} • $label", style = MaterialTheme.typography.labelSmall) }
+                                        Icon(
+                                            imageVector = Icons.Rounded.Dialpad,
+                                            contentDescription = null,
+                                            modifier = Modifier.size(18.dp)
+                                        )
+                                        Spacer(modifier = Modifier.size(8.dp))
+                                        Text(
+                                            text = if (isEs) "Editar USSD Bancarios" else "Edit Bank USSD",
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        Surface(
+                                            shape = RoundedCornerShape(50),
+                                            color = MaterialTheme.colorScheme.primaryContainer
+                                        ) {
+                                            Text(
+                                                text = bancaUssdCodes.size.toString(),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = MaterialTheme.colorScheme.onPrimaryContainer,
+                                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                                             )
                                         }
                                     }
@@ -1479,16 +1503,38 @@ fun PluginsDialog(
                     }
                 }
             }
-        },
-        confirmButton = {
-            TextButton(
-                onClick = onDismiss,
-                modifier = Modifier.testTag("plugins_dialog_close_btn")
-            ) {
-                Text(strings.workflowCloseBtn)
-            }
         }
-    )
+    }
+
+    if (showGoogleInfoDialog) {
+        GooglePluginInfoDialog(
+            onDismiss = { showGoogleInfoDialog = false }
+        )
+    }
+
+    if (showEtecsaUssdEditor) {
+        EtecsaUssdEditorDialog(
+            ussdCodes = etecsaUssdCodes,
+            isEs = isEsUi,
+            onExecuteUssd = onLaunchEtecsaUssd,
+            onSaveUssd = onSaveEtecsaUssdCode,
+            onDeleteUssd = onDeleteEtecsaUssdCode,
+            onRestoreDefaults = onRestoreDefaultEtecsaUssdCodes,
+            onDismiss = { showEtecsaUssdEditor = false }
+        )
+    }
+
+    if (showBancaUssdEditor) {
+        BancaUssdEditorDialog(
+            ussdCodes = bancaUssdCodes,
+            isEs = isEsUi,
+            onExecuteUssd = onLaunchBancaUssd,
+            onSaveUssd = onSaveBancaUssdCode,
+            onDeleteUssd = onDeleteBancaUssdCode,
+            onRestoreDefaults = onRestoreDefaultBancaUssdCodes,
+            onDismiss = { showBancaUssdEditor = false }
+        )
+    }
 }
 
 @Composable

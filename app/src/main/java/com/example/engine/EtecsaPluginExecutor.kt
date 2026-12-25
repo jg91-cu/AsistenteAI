@@ -20,6 +20,7 @@ import com.example.data.local.MessageRole
 import com.example.data.local.AsistenteAiDatabase
 import com.example.data.prefs.AppSettings
 import com.example.data.prefs.EtecsaSpecialNumber
+import com.example.data.prefs.EtecsaUssdEntry
 import com.example.ui.i18n.stringsForLanguage
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.flow.toList
@@ -67,6 +68,20 @@ class EtecsaPluginExecutor(
             EtecsaUssdShortcut("planes_sms", "*133*3#", "Planes de SMS", "SMS plans", "plans"),
             EtecsaUssdShortcut("transfer_menu", "*234#", "Transferir saldo (Menú)", "Transfer balance (Menu)", "transfer")
         )
+
+        fun defaultUssdEntries(isEs: Boolean): List<EtecsaUssdEntry> =
+            REGISTERED_USSD_CODES.map { shortcut ->
+                EtecsaUssdEntry(
+                    id = shortcut.id,
+                    code = shortcut.code,
+                    functionName = if (isEs) shortcut.titleEs else shortcut.titleEn,
+                    category = shortcut.category
+                )
+            }
+
+        fun effectiveUssdCodes(settings: AppSettings, isEs: Boolean): List<EtecsaUssdEntry> =
+            if (settings.etecsaUssdCustomized) settings.etecsaUssdCodes
+            else defaultUssdEntries(isEs)
     }
 
     suspend fun ensureEtecsaChatSession(settings: AppSettings): ChatSessionEntity {
@@ -352,6 +367,13 @@ class EtecsaPluginExecutor(
         }
         if (aliasHit) return true
 
+        val customUssdHit = settings.etecsaUssdCustomized && settings.etecsaUssdCodes.any { entry ->
+            val fn = normalize(entry.functionName)
+            (fn.length >= 4 && norm.contains(fn)) ||
+                (entry.code.length >= 4 && norm.contains(entry.code.lowercase(Locale.ROOT)))
+        }
+        if (customUssdHit) return true
+
         return norm.contains("etecsa") || norm.contains("cubacel") || norm.contains("nauta") ||
             norm.contains("222") || norm.contains("133") || norm.contains("234") ||
             norm.contains("comprobar saldo") || norm.contains("consultar saldo") ||
@@ -377,20 +399,31 @@ class EtecsaPluginExecutor(
         val status = detectCubanNumberInfo(settings)
         if (!status.isCubaDetected) return ""
 
+        val isEs = settings.languageCode.lowercase().startsWith("es")
         val myNum = settings.etecsaMyNumber.ifBlank { status.detectedNumber }.ifBlank { "No configurado" }
+        val hasSavedPin = settings.etecsaTransferPin.filter { it.isDigit() }.length == 4
         val specialsDesc = if (settings.etecsaSpecialNumbers.isEmpty()) {
             "Ninguno guardado aún"
         } else {
             settings.etecsaSpecialNumbers.joinToString("; ") { "${it.alias} -> ${it.phoneNumber}" }
         }
+        val configuredUssds = effectiveUssdCodes(settings, isEs)
+        val ussdListDesc = if (configuredUssds.isEmpty()) {
+            "None configured"
+        } else {
+            configuredUssds.joinToString("; ") { "${it.functionName}: ${it.code}" }
+        }
         return """
 [ACTIVE PLUGIN: SERVICIOS ETECSA (CUBA)]
 My Cuban number: $myNum
+Saved transfer PIN: ${if (hasSavedPin) "YES (app auto-fills it on transfer, never ask user for PIN)" else "NO"}
 Special numbers (alias -> phone): $specialsDesc
+Configured USSD codes: $ussdListDesc
 Available ETECSA USSD tools (emit ONE tag when requested; app automatically dials USSD, reads response & summarizes):
 - Check balance/bonuses/data/minutes/sms: [[ETECSA:BALANCE|saldo|datos|bono|minutos|sms]]
 - Buy data plans / combos / packages: [[ETECSA:PLANS|menu|datos|combos|voz|sms]]
-- Transfer balance (*234*1*num*pin*amount# or *234#): [[ETECSA:TRANSFER|alias_or_phone|amount_cup|pin]]
+- Transfer balance (*234*1*num*pin*amount# using saved PIN automatically if available): [[ETECSA:TRANSFER|alias_or_phone|amount_cup]]
+- Execute a specific configured USSD code: [[ETECSA:USSD|code|function_name]]
 - Read my saved ETECSA number: [[ETECSA:MY_NUMBER]]
 - List ETECSA special numbers/aliases: [[ETECSA:SPECIAL_NUMBERS]]
 Keep surrounding text brief; the app executes the tag and appends the real USSD summary.
@@ -475,6 +508,17 @@ Keep surrounding text brief; the app executes the tag and appends the real USSD 
             return openBalanceUssd(type, settings, isEs)
         }
 
+        // 6. Match any custom/configured USSD code by function name or explicit code
+        val matchedCustom = effectiveUssdCodes(settings, isEs).firstOrNull { entry ->
+            val fnNorm = normalize(entry.functionName)
+            val codeLower = entry.code.trim().lowercase(Locale.ROOT)
+            (codeLower.length >= 4 && trimmed.lowercase(Locale.ROOT).contains(codeLower)) ||
+                (entry.category == "custom" && fnNorm.length >= 4 && norm.contains(fnNorm))
+        }
+        if (matchedCustom != null) {
+            return executeUssdAction(matchedCustom.code, matchedCustom.functionName, settings)
+        }
+
         return PluginExecutionResult(handled = false, message = "")
     }
 
@@ -515,6 +559,15 @@ Keep surrounding text brief; the app executes the tag and appends the real USSD 
                     )
                 }
                 "SPECIAL_NUMBERS" -> listSpecialNumbersResult(settings, isEs)
+                "USSD" -> {
+                    val code = args.firstOrNull().orEmpty().trim()
+                    val label = args.getOrNull(1)?.trim().orEmpty().ifBlank { code }
+                    if (code.isNotBlank() && (code.contains('*') || code.contains('#'))) {
+                        executeUssdAction(code, label, settings)
+                    } else {
+                        PluginExecutionResult(false, "")
+                    }
+                }
                 else -> PluginExecutionResult(false, "")
             }
             if (exec.handled && exec.message.isNotBlank()) {
@@ -554,16 +607,19 @@ Keep surrounding text brief; the app executes the tag and appends the real USSD 
     }
 
     suspend fun openBalanceUssd(type: String, settings: AppSettings, isEs: Boolean): PluginExecutionResult {
-        val (code, labelEs, labelEn) = when (type.lowercase(Locale.ROOT).trim()) {
-            "datos", "data", "mb", "megas" -> Triple("*222*328#", "consulta de datos (MB)", "data balance (MB)")
-            "bono", "bonus" -> Triple("*222*266#", "consulta de bono", "bonus balance")
-            "minutos", "voz", "voice", "minutes" -> Triple("*222*869#", "consulta de minutos de voz", "voice minutes")
-            "sms" -> Triple("*222*767#", "consulta de paquetes SMS", "SMS balance")
-            else -> Triple("*222#", "saldo principal ETECSA", "ETECSA main balance")
+        val (id, defaultCode, defaultLabelEs, defaultLabelEn) = when (type.lowercase(Locale.ROOT).trim()) {
+            "datos", "data", "mb", "megas" -> listOf("datos", "*222*328#", "consulta de datos (MB)", "data balance (MB)")
+            "bono", "bonus" -> listOf("bono", "*222*266#", "consulta de bono", "bonus balance")
+            "minutos", "voz", "voice", "minutes" -> listOf("minutos", "*222*869#", "consulta de minutos de voz", "voice minutes")
+            "sms" -> listOf("sms", "*222*767#", "consulta de paquetes SMS", "SMS balance")
+            else -> listOf("saldo", "*222#", "saldo principal ETECSA", "ETECSA main balance")
         }
+        val configured = effectiveUssdCodes(settings, isEs).firstOrNull { it.id == id }
+        val code = configured?.code?.takeIf { it.isNotBlank() } ?: defaultCode
+        val actionDesc = configured?.functionName?.takeIf { it.isNotBlank() } ?: if (isEs) defaultLabelEs else defaultLabelEn
         return executeUssdAndSummarize(
             ussdCode = code,
-            actionDesc = if (isEs) labelEs else labelEn,
+            actionDesc = actionDesc,
             toolUsed = "ETECSA_BALANCE",
             settings = settings,
             isEs = isEs,
@@ -572,16 +628,19 @@ Keep surrounding text brief; the app executes the tag and appends the real USSD 
     }
 
     suspend fun openPlansUssd(type: String, settings: AppSettings, isEs: Boolean): PluginExecutionResult {
-        val (code, labelEs, labelEn) = when (type.lowercase(Locale.ROOT).trim()) {
-            "combos", "planes_datos" -> Triple("*133*5#", "compra de planes de datos y combos", "data plans & combos")
-            "datos", "data", "paquetes" -> Triple("*133*1#", "paquetes de datos ETECSA", "ETECSA data packages")
-            "voz", "voice", "minutos" -> Triple("*133*2#", "planes de voz ETECSA", "ETECSA voice plans")
-            "sms" -> Triple("*133*3#", "planes de SMS ETECSA", "ETECSA SMS plans")
-            else -> Triple("*133#", "menú de compra de planes y paquetes ETECSA", "ETECSA plans & packages menu")
+        val (id, defaultCode, defaultLabelEs, defaultLabelEn) = when (type.lowercase(Locale.ROOT).trim()) {
+            "combos", "planes_datos" -> listOf("planes_datos", "*133*5#", "compra de planes de datos y combos", "data plans & combos")
+            "datos", "data", "paquetes" -> listOf("paquetes_datos", "*133*1#", "paquetes de datos ETECSA", "ETECSA data packages")
+            "voz", "voice", "minutos" -> listOf("planes_voz", "*133*2#", "planes de voz ETECSA", "ETECSA voice plans")
+            "sms" -> listOf("planes_sms", "*133*3#", "planes de SMS ETECSA", "ETECSA SMS plans")
+            else -> listOf("planes_menu", "*133#", "menú de compra de planes y paquetes ETECSA", "ETECSA plans & packages menu")
         }
+        val configured = effectiveUssdCodes(settings, isEs).firstOrNull { it.id == id }
+        val code = configured?.code?.takeIf { it.isNotBlank() } ?: defaultCode
+        val actionDesc = configured?.functionName?.takeIf { it.isNotBlank() } ?: if (isEs) defaultLabelEs else defaultLabelEn
         return executeUssdAndSummarize(
             ussdCode = code,
-            actionDesc = if (isEs) labelEs else labelEn,
+            actionDesc = actionDesc,
             toolUsed = "ETECSA_PLANS",
             settings = settings,
             isEs = isEs,
@@ -665,11 +724,18 @@ Keep surrounding text brief; the app executes the tag and appends the real USSD 
             )
 
         val cleanAmount = amount.filter { it.isDigit() }
-        val cleanPin = pin.filter { it.isDigit() }
+        val explicitPin = pin.filter { it.isDigit() }
+        val savedPin = settings.etecsaTransferPin.filter { it.isDigit() }.take(4)
+        val cleanPin = if (explicitPin.length == 4) explicitPin else savedPin
         if (cleanAmount.isBlank() || cleanPin.length != 4) {
             val missing = buildList {
                 if (cleanAmount.isBlank()) add(if (isEs) "el monto en CUP" else "the amount in CUP")
-                if (cleanPin.length != 4) add(if (isEs) "tu clave de 4 dígitos" else "your 4-digit PIN")
+                if (cleanPin.length != 4) {
+                    add(
+                        if (isEs) "tu clave de 4 dígitos (puedes guardarla en Modelos → Plugins → Servicios ETECSA → Clave de Transferir saldo)"
+                        else "your 4-digit PIN (you can save it in Models → Plugins → ETECSA Services → Transfer Balance PIN)"
+                    )
+                }
             }.joinToString(if (isEs) " y " else " and ")
             return PluginExecutionResult(
                 handled = true,

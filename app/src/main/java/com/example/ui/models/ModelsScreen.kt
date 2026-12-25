@@ -111,7 +111,6 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import com.example.ui.components.ModelFamilyBadge
-import com.example.ui.components.PluginsDialog
 import com.example.ui.components.UserMemoryDialog
 import com.example.ui.i18n.LocalAppStrings
 import com.example.ui.theme.TierComfortableDarkBadgeBg
@@ -144,6 +143,7 @@ import com.example.ui.theme.TierRecommendedLightContainer
 fun ModelsScreen(
     viewModel: ModelsViewModel,
     initialTab: ModelsTab? = null,
+    onOpenPlugins: () -> Unit = {},
     onBack: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
@@ -157,7 +157,6 @@ fun ModelsScreen(
     var editingProvider by remember { mutableStateOf<CloudProviderEntity?>(null) }
     var showAddCustomProvider by remember { mutableStateOf(false) }
     var showCustomInstructions by remember { mutableStateOf(false) }
-    var showPluginsDialog by remember { mutableStateOf(false) }
 
     LaunchedEffect(initialTab) {
         if (initialTab != null) {
@@ -341,7 +340,7 @@ fun ModelsScreen(
                 FilledTonalButton(
                     onClick = {
                         viewModel.refreshCubaDetection()
-                        showPluginsDialog = true
+                        onOpenPlugins()
                     },
                     shape = RoundedCornerShape(14.dp),
                     modifier = Modifier
@@ -686,63 +685,6 @@ fun ModelsScreen(
             onRemoveInstruction = viewModel::removeCustomInstruction,
             onClearInstructions = viewModel::clearCustomInstructions,
             onDismiss = { showCustomInstructions = false }
-        )
-    }
-
-    if (showPluginsDialog) {
-        PluginsDialog(
-            googlePluginEnabled = uiState.googlePluginEnabled,
-            googleClientId = uiState.googleClientId,
-            googleClientSecret = uiState.googleClientSecret,
-            googleAccountEmail = uiState.googleAccountEmail,
-            googleHasToken = uiState.googleHasToken,
-            googleGmailEnabled = uiState.googleGmailEnabled,
-            googleDriveEnabled = uiState.googleDriveEnabled,
-            googleCalendarEnabled = uiState.googleCalendarEnabled,
-            isGoogleAuthInProgress = uiState.isGoogleAuthInProgress,
-            onToggleGooglePlugin = viewModel::toggleGooglePlugin,
-            onUpdateGoogleCapabilities = viewModel::updateGoogleCapabilities,
-            onConnectGoogleOAuth = viewModel::connectGoogleOAuth,
-            onSaveGoogleManualToken = viewModel::saveGoogleManualToken,
-            onDisconnectGoogle = viewModel::disconnectGoogleAccount,
-            superPermissionsEnabled = uiState.superPermissionsPluginEnabled,
-            searchFolders = uiState.superPermSearchFolders,
-            onToggleSuperPermissions = viewModel::toggleSuperPermissionsPlugin,
-            onAddSearchFolder = viewModel::addSuperPermSearchFolder,
-            onRemoveSearchFolder = viewModel::removeSuperPermSearchFolder,
-            isCubaDetected = uiState.isCubaDetected,
-            cubaDetectedNumber = uiState.cubaDetectedNumber,
-            cubaCarrierLabel = uiState.cubaCarrierLabel,
-            etecsaPluginEnabled = uiState.etecsaPluginEnabled,
-            etecsaMyNumber = uiState.etecsaMyNumber,
-            etecsaSpecialNumbers = uiState.etecsaSpecialNumbers,
-            onToggleEtecsaPlugin = viewModel::toggleEtecsaPlugin,
-            onSaveEtecsaMyNumber = viewModel::saveEtecsaMyNumber,
-            onAddEtecsaSpecialNumber = viewModel::addEtecsaSpecialNumber,
-            onRemoveEtecsaSpecialNumber = viewModel::removeEtecsaSpecialNumber,
-            onLaunchEtecsaUssd = viewModel::launchEtecsaUssd,
-            onOpenEtecsaChat = {
-                showPluginsDialog = false
-                viewModel.openEtecsaChat()
-            },
-            onRefreshCubaDetection = viewModel::refreshCubaDetection,
-            bancaPluginEnabled = uiState.bancaPluginEnabled,
-            bancaSelectedBank = uiState.bancaSelectedBank,
-            bancaPersonalCards = uiState.bancaPersonalCards,
-            bancaTrustedCards = uiState.bancaTrustedCards,
-            onToggleBancaPlugin = viewModel::toggleBancaPlugin,
-            onSetBancaSelectedBank = viewModel::setBancaSelectedBank,
-            onAddBancaPersonalCard = viewModel::addBancaPersonalCard,
-            onRemoveBancaPersonalCard = viewModel::removeBancaPersonalCard,
-            onAddBancaTrustedCard = viewModel::addBancaTrustedCard,
-            onRemoveBancaTrustedCard = viewModel::removeBancaTrustedCard,
-            onLaunchBancaUssd = viewModel::launchBancaUssd,
-            onCheckBancaCardBalance = viewModel::checkBancaPersonalCardBalance,
-            onOpenBancaChat = {
-                showPluginsDialog = false
-                viewModel.openBancaChat()
-            },
-            onDismiss = { showPluginsDialog = false }
         )
     }
 }

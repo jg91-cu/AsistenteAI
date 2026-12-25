@@ -31,11 +31,13 @@ import com.example.ui.settings.SettingsScreen
 import com.example.ui.settings.SettingsViewModel
 import kotlinx.serialization.Serializable
 
+import com.example.ui.components.PluginsScreen
 import com.example.ui.models.ModelsTab
 import androidx.navigation.toRoute
 
 @Serializable object ChatRoute
 @Serializable data class ModelsRoute(val initialTab: String? = null)
+@Serializable object PluginsRoute
 @Serializable object SettingsRoute
 @Serializable object ParametersOptimizationRoute
 
@@ -99,7 +101,82 @@ fun AsistenteAiApp(container: AppContainer) {
                         ModelsScreen(
                             viewModel = modelsViewModel,
                             initialTab = initialTab,
+                            onOpenPlugins = { navigateTo(PluginsRoute) },
                             onBack = { navController.popBackStack() }
+                        )
+                    }
+                    composable<PluginsRoute> { backStackEntry ->
+                        val modelsEntry = remember(backStackEntry) {
+                            runCatching { navController.getBackStackEntry<ModelsRoute>() }.getOrNull()
+                        }
+                        val modelsViewModel: ModelsViewModel = if (modelsEntry != null) {
+                            viewModel(
+                                viewModelStoreOwner = modelsEntry,
+                                factory = ModelsViewModel.Factory(context, container)
+                            )
+                        } else {
+                            viewModel(factory = ModelsViewModel.Factory(context, container))
+                        }
+                        val modelsUiState by modelsViewModel.uiState.collectAsStateWithLifecycle()
+                        PluginsScreen(
+                            googlePluginEnabled = modelsUiState.googlePluginEnabled,
+                            googleClientId = modelsUiState.googleClientId,
+                            googleClientSecret = modelsUiState.googleClientSecret,
+                            googleAccountEmail = modelsUiState.googleAccountEmail,
+                            googleHasToken = modelsUiState.googleHasToken,
+                            googleGmailEnabled = modelsUiState.googleGmailEnabled,
+                            googleDriveEnabled = modelsUiState.googleDriveEnabled,
+                            googleCalendarEnabled = modelsUiState.googleCalendarEnabled,
+                            isGoogleAuthInProgress = modelsUiState.isGoogleAuthInProgress,
+                            onToggleGooglePlugin = modelsViewModel::toggleGooglePlugin,
+                            onUpdateGoogleCapabilities = modelsViewModel::updateGoogleCapabilities,
+                            onConnectGoogleOAuth = modelsViewModel::connectGoogleOAuth,
+                            onSaveGoogleManualToken = modelsViewModel::saveGoogleManualToken,
+                            onDisconnectGoogle = modelsViewModel::disconnectGoogleAccount,
+                            superPermissionsEnabled = modelsUiState.superPermissionsPluginEnabled,
+                            searchFolders = modelsUiState.superPermSearchFolders,
+                            onToggleSuperPermissions = modelsViewModel::toggleSuperPermissionsPlugin,
+                            onAddSearchFolder = modelsViewModel::addSuperPermSearchFolder,
+                            onRemoveSearchFolder = modelsViewModel::removeSuperPermSearchFolder,
+                            isCubaDetected = modelsUiState.isCubaDetected,
+                            cubaDetectedNumber = modelsUiState.cubaDetectedNumber,
+                            cubaCarrierLabel = modelsUiState.cubaCarrierLabel,
+                            etecsaPluginEnabled = modelsUiState.etecsaPluginEnabled,
+                            etecsaMyNumber = modelsUiState.etecsaMyNumber,
+                            etecsaTransferPin = modelsUiState.etecsaTransferPin,
+                            etecsaSpecialNumbers = modelsUiState.etecsaSpecialNumbers,
+                            etecsaUssdCodes = modelsUiState.etecsaUssdCodes,
+                            onToggleEtecsaPlugin = modelsViewModel::toggleEtecsaPlugin,
+                            onSaveEtecsaMyNumber = modelsViewModel::saveEtecsaMyNumber,
+                            onSaveEtecsaTransferPin = modelsViewModel::saveEtecsaTransferPin,
+                            onAddEtecsaSpecialNumber = modelsViewModel::addEtecsaSpecialNumber,
+                            onRemoveEtecsaSpecialNumber = modelsViewModel::removeEtecsaSpecialNumber,
+                            onSaveEtecsaUssdCode = modelsViewModel::saveEtecsaUssdCode,
+                            onDeleteEtecsaUssdCode = modelsViewModel::deleteEtecsaUssdCode,
+                            onRestoreDefaultEtecsaUssdCodes = modelsViewModel::restoreDefaultEtecsaUssdCodes,
+                            onLaunchEtecsaUssd = modelsViewModel::launchEtecsaUssd,
+                            onOpenEtecsaChat = modelsViewModel::openEtecsaChat,
+                            onRefreshCubaDetection = modelsViewModel::refreshCubaDetection,
+                            bancaPluginEnabled = modelsUiState.bancaPluginEnabled,
+                            bancaSelectedBank = modelsUiState.bancaSelectedBank,
+                            bancaPersonalCards = modelsUiState.bancaPersonalCards,
+                            bancaTrustedCards = modelsUiState.bancaTrustedCards,
+                            bancaUssdCodes = modelsUiState.bancaUssdCodes,
+                            onToggleBancaPlugin = modelsViewModel::toggleBancaPlugin,
+                            onSetBancaSelectedBank = modelsViewModel::setBancaSelectedBank,
+                            onAddBancaPersonalCard = modelsViewModel::addBancaPersonalCard,
+                            onRemoveBancaPersonalCard = modelsViewModel::removeBancaPersonalCard,
+                            onAddBancaTrustedCard = modelsViewModel::addBancaTrustedCard,
+                            onRemoveBancaTrustedCard = modelsViewModel::removeBancaTrustedCard,
+                            onSaveBancaUssdCode = modelsViewModel::saveBancaUssdCode,
+                            onDeleteBancaUssdCode = modelsViewModel::deleteBancaUssdCode,
+                            onRestoreDefaultBancaUssdCodes = modelsViewModel::restoreDefaultBancaUssdCodes,
+                            onLaunchBancaUssd = modelsViewModel::launchBancaUssd,
+                            onCheckBancaCardBalance = modelsViewModel::checkBancaPersonalCardBalance,
+                            onOpenBancaChat = modelsViewModel::openBancaChat,
+                            snackbarMessage = modelsUiState.snackbarMessage,
+                            onClearSnackbar = modelsViewModel::clearMessage,
+                            onDismiss = { navController.popBackStack() }
                         )
                     }
                     composable<SettingsRoute> {

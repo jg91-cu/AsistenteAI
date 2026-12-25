@@ -14,6 +14,7 @@ import com.example.data.local.ExecutionMode
 import com.example.data.local.MessageRole
 import com.example.data.local.AsistenteAiDatabase
 import com.example.data.prefs.AppSettings
+import com.example.data.prefs.BancaUssdEntry
 import com.example.data.prefs.BankCardEntry
 import com.example.data.prefs.SettingsStore
 import com.example.ui.i18n.stringsForLanguage
@@ -91,6 +92,64 @@ class BancaRemotaPluginExecutor(
             BancaUssdShortcut("recarga", "*444*54#", "Recarga móvil", "Mobile top-up", "pay"),
             BancaUssdShortcut("telefono", "*444*41#", "Pago teléfono", "Phone bill", "pay")
         )
+
+        private val DEFAULT_KEYWORDS_ES: Map<String, String> = mapOf(
+            "menu" to "menu banca, banca remota",
+            "auth_banmet" to "autenticar metropolitano, entrar banmet",
+            "auth_bpa" to "autenticar bpa, entrar bpa",
+            "auth_bandec" to "autenticar bandec, entrar bandec",
+            "logout" to "cerrar sesion banca",
+            "saldo_tarjeta" to "saldo tarjeta, dinero tarjeta",
+            "operaciones" to "ultimas operaciones, movimientos tarjeta",
+            "transferir" to "transferir tarjeta",
+            "electricidad" to "pagar electricidad, pagar la luz",
+            "recarga" to "recarga movil por banca",
+            "telefono" to "pagar telefono, factura telefonica"
+        )
+
+        private val DEFAULT_KEYWORDS_EN: Map<String, String> = mapOf(
+            "menu" to "banking menu, mobile banking",
+            "auth_banmet" to "login banmet",
+            "auth_bpa" to "login bpa",
+            "auth_bandec" to "login bandec",
+            "logout" to "bank logout",
+            "saldo_tarjeta" to "card balance",
+            "operaciones" to "recent transactions",
+            "transferir" to "transfer to card",
+            "electricidad" to "electricity bill",
+            "recarga" to "mobile top-up",
+            "telefono" to "phone bill"
+        )
+
+        fun defaultUssdEntries(isEs: Boolean): List<BancaUssdEntry> =
+            REGISTERED_BANK_USSD_CODES.map { shortcut ->
+                BancaUssdEntry(
+                    id = shortcut.id,
+                    code = shortcut.code,
+                    functionName = if (isEs) shortcut.titleEs else shortcut.titleEn,
+                    keyword = (if (isEs) DEFAULT_KEYWORDS_ES[shortcut.id] else DEFAULT_KEYWORDS_EN[shortcut.id]).orEmpty(),
+                    category = shortcut.category
+                )
+            }
+
+        fun effectiveUssdCodes(settings: AppSettings, isEs: Boolean): List<BancaUssdEntry> =
+            if (settings.bancaUssdCustomized) settings.bancaUssdCodes
+            else defaultUssdEntries(isEs)
+
+        fun matchesEntryKeywordOrCode(normPrompt: String, rawPromptLower: String, entry: BancaUssdEntry): Boolean {
+            val codeLower = entry.code.trim().lowercase(Locale.ROOT)
+            if (codeLower.length >= 4 && rawPromptLower.contains(codeLower)) return true
+            val keywords = entry.keyword
+                .split(',', ';')
+                .map { normalizeText(it) }
+                .filter { it.length >= 3 }
+            return keywords.any { kw -> normPrompt.contains(kw) }
+        }
+
+        private fun normalizeText(input: String): String {
+            val decomposed = Normalizer.normalize(input.trim(), Normalizer.Form.NFD)
+            return decomposed.replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "").lowercase(Locale.ROOT)
+        }
 
         fun authCodeForBank(bank: String): String = when (bank.uppercase(Locale.ROOT)) {
             "BANDEC" -> "*444*40*01#"
@@ -279,7 +338,10 @@ class BancaRemotaPluginExecutor(
                     norm.contains("comprobar") || norm.contains("pagar") || norm.contains("cuenta") ||
                     norm.contains("recarg"))
         }
-        return cardAliasMatch
+        val customUssdMatch = settings.bancaUssdCustomized && settings.bancaUssdCodes.any { entry ->
+            matchesEntryKeywordOrCode(norm, rawPrompt.lowercase(Locale.ROOT), entry)
+        }
+        return cardAliasMatch || customUssdMatch
     }
 
     fun buildPromptCapabilitiesBlock(settings: AppSettings): String {
@@ -296,17 +358,29 @@ class BancaRemotaPluginExecutor(
         } else {
             settings.bancaTrustedCards.joinToString("; ") { "${it.alias} (${it.bank}, ${maskCardNumber(it.cardNumber)})" }
         }
+        val isEs = settings.languageCode.lowercase().startsWith("es")
+        val configuredUssds = effectiveUssdCodes(settings, isEs)
+        val ussdListDesc = if (configuredUssds.isEmpty()) {
+            "None configured"
+        } else {
+            configuredUssds.joinToString("; ") {
+                val kw = if (it.keyword.isNotBlank()) " [keyword: ${it.keyword}]" else ""
+                "${it.functionName}: ${it.code}$kw"
+            }
+        }
         return """
 [ACTIVE PLUGIN: BANCA REMOTA CUBA (*444#)]
 Default bank: ${settings.bancaSelectedBank}
 Personal cards: $personalDesc
 Trusted cards (alias): $trustedDesc
+Configured Bank USSD codes: $ussdListDesc
 Available Cuban Banking USSD tools (emit ONE tag when requested; app handles account selection, bank auth + PAGOxMOVIL SMS + USSD):
 - Authenticate / log out of bank: [[BANCA:AUTH|BANMET|BPA|BANDEC|LOGOUT]]
 - Check personal card money (*444*46#): [[BANCA:CARD_BALANCE|optional_personal_card_alias]]
 - Recent card transactions (*444*48#): [[BANCA:OPERATIONS]]
 - Transfer money to trusted/personal card (*444*45# or *444*45*card*amount#): [[BANCA:TRANSFER|alias_or_card|amount_cup]]
 - Utility / mobile payment (*444*51# electricity, *444*54# mobile top-up, *444*41# phone): [[BANCA:PAY|electricity|mobile|phone]]
+- Execute a specific configured bank USSD code: [[BANCA:USSD|code|function_name]]
 - List saved personal or trusted cards: [[BANCA:LIST_CARDS]]
 Keep surrounding text concise; the app executes the workflow and appends the result.
 """.trim()
@@ -397,6 +471,30 @@ Keep surrounding text concise; the app executes the workflow and appends the res
             norm.contains("personas de confianza") || norm.contains("cuentas bancarias")
         ) {
             return listCardsResult(settings, isEs)
+        }
+
+        // 1.5 Custom/edited Bank USSD keyword or explicit code match
+        val rawLower = trimmed.lowercase(Locale.ROOT)
+        val matchedCustomKeyword = if (settings.bancaUssdCustomized) {
+            settings.bancaUssdCodes.firstOrNull { entry ->
+                (entry.category == "custom" && matchesEntryKeywordOrCode(norm, rawLower, entry)) ||
+                    (entry.code.length >= 4 && rawLower.contains(entry.code.trim().lowercase(Locale.ROOT)))
+            } ?: settings.bancaUssdCodes.firstOrNull { entry ->
+                val defaultEntry = defaultUssdEntries(isEs).firstOrNull { it.id == entry.id }
+                val keywordChanged = defaultEntry != null && entry.keyword.trim() != defaultEntry.keyword.trim()
+                keywordChanged && matchesEntryKeywordOrCode(norm, rawLower, entry)
+            }
+        } else {
+            null
+        }
+        if (matchedCustomKeyword != null) {
+            return etecsaPluginExecutor.executeCubanUssd(
+                ussdCode = matchedCustomKeyword.code,
+                actionDesc = matchedCustomKeyword.functionName,
+                toolUsed = "BANCA_USSD",
+                settings = settings,
+                preferInteractiveCall = true
+            )
         }
 
         // 2. Bank log out / direct authentication request
@@ -523,9 +621,10 @@ Keep surrounding text concise; the app executes the workflow and appends the res
         }
 
         if (norm == "banca remota" || norm == "abrir banca remota" || norm == "menu banca") {
+            val menuEntry = effectiveUssdCodes(settings, isEs).firstOrNull { it.id == "menu" }
             return etecsaPluginExecutor.executeCubanUssd(
-                ussdCode = "*444#",
-                actionDesc = if (isEs) "menú de Banca Móvil" else "Mobile Banking menu",
+                ussdCode = menuEntry?.code ?: "*444#",
+                actionDesc = menuEntry?.functionName ?: if (isEs) "menú de Banca Móvil" else "Mobile Banking menu",
                 toolUsed = "BANCA_MENU",
                 settings = settings,
                 preferInteractiveCall = true
@@ -583,6 +682,15 @@ Keep surrounding text concise; the app executes the workflow and appends the res
                     else -> beginAuthOrAccountSelection("", BancaPendingOperation("*444*51#", "pago electricidad", "electricity payment", "BANCA_PAY", preferInteractiveCall = true), settings, isEs)
                 }
                 "LIST_CARDS" -> listCardsResult(settings, isEs)
+                "USSD" -> {
+                    val code = args.firstOrNull().orEmpty().trim()
+                    val label = args.getOrNull(1)?.trim().orEmpty().ifBlank { code }
+                    if (code.isNotBlank() && (code.contains('*') || code.contains('#'))) {
+                        etecsaPluginExecutor.executeCubanUssd(code, label, "BANCA_USSD", settings, true)
+                    } else {
+                        PluginExecutionResult(false, "")
+                    }
+                }
                 else -> PluginExecutionResult(false, "")
             }
             if (exec.handled && exec.message.isNotBlank()) {

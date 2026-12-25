@@ -11,8 +11,10 @@ import com.example.data.local.CloudProviderType
 import com.example.data.local.LocalModelEntity
 import com.example.data.local.ModelCapability
 import com.example.data.prefs.AppSettings
+import com.example.data.prefs.BancaUssdEntry
 import com.example.data.prefs.BankCardEntry
 import com.example.data.prefs.EtecsaSpecialNumber
+import com.example.data.prefs.EtecsaUssdEntry
 import com.example.data.prefs.SearchFolderEntry
 import com.example.data.prefs.SpeechRecognitionMode
 import com.example.engine.BancaRemotaPluginExecutor
@@ -83,11 +85,14 @@ data class ModelsUiState(
     val cubaCarrierLabel: String = "",
     val etecsaPluginEnabled: Boolean = false,
     val etecsaMyNumber: String = "",
+    val etecsaTransferPin: String = "",
     val etecsaSpecialNumbers: List<EtecsaSpecialNumber> = emptyList(),
+    val etecsaUssdCodes: List<EtecsaUssdEntry> = emptyList(),
     val bancaPluginEnabled: Boolean = false,
     val bancaSelectedBank: String = "BANMET",
     val bancaPersonalCards: List<BankCardEntry> = emptyList(),
     val bancaTrustedCards: List<BankCardEntry> = emptyList(),
+    val bancaUssdCodes: List<BancaUssdEntry> = emptyList(),
     val cubaRefreshTick: Int = 0,
     val allowIncompatibleModels: Boolean = false,
     val cloudProxyEnabled: Boolean = false,
@@ -167,11 +172,20 @@ class ModelsViewModel(
             cubaCarrierLabel = cubaStatus.carrierLabel,
             etecsaPluginEnabled = settings.etecsaPluginEnabled,
             etecsaMyNumber = settings.etecsaMyNumber,
+            etecsaTransferPin = settings.etecsaTransferPin,
             etecsaSpecialNumbers = settings.etecsaSpecialNumbers,
+            etecsaUssdCodes = EtecsaPluginExecutor.effectiveUssdCodes(
+                settings = settings,
+                isEs = settings.languageCode.lowercase().startsWith("es")
+            ),
             bancaPluginEnabled = settings.bancaPluginEnabled,
             bancaSelectedBank = settings.bancaSelectedBank,
             bancaPersonalCards = settings.bancaPersonalCards,
             bancaTrustedCards = settings.bancaTrustedCards,
+            bancaUssdCodes = BancaRemotaPluginExecutor.effectiveUssdCodes(
+                settings = settings,
+                isEs = settings.languageCode.lowercase().startsWith("es")
+            ),
             allowIncompatibleModels = settings.allowIncompatibleModels,
             cloudProxyEnabled = settings.cloudProxyEnabled
         )
@@ -483,6 +497,128 @@ class ModelsViewModel(
         }
     }
 
+    fun saveEtecsaTransferPin(pin: String) {
+        val digits = pin.filter { it.isDigit() }.take(4)
+        viewModelScope.launch {
+            val settings = container.settingsStore.settings.first()
+            val isEs = settings.languageCode.lowercase().startsWith("es")
+            if (digits.isNotEmpty() && digits.length != 4) {
+                _localUi.update {
+                    it.copy(
+                        snackbarMessage = if (isEs) "La clave debe tener exactamente 4 dígitos."
+                        else "Transfer PIN must be exactly 4 digits."
+                    )
+                }
+                return@launch
+            }
+            container.settingsStore.update { it.copy(etecsaTransferPin = digits) }
+            _localUi.update {
+                it.copy(
+                    snackbarMessage = when {
+                        digits.isEmpty() && isEs -> "Clave de transferir saldo eliminada"
+                        digits.isEmpty() -> "Transfer balance PIN cleared"
+                        isEs -> "Clave de transferir saldo guardada"
+                        else -> "Transfer balance PIN saved"
+                    }
+                )
+            }
+        }
+    }
+
+    fun saveEtecsaUssdCode(
+        existingId: String?,
+        functionName: String,
+        code: String,
+        category: String
+    ) {
+        val cleanName = functionName.trim()
+        val cleanCode = code.trim()
+        val cleanCat = category.trim().ifBlank { "custom" }
+        viewModelScope.launch {
+            val settings = container.settingsStore.settings.first()
+            val isEs = settings.languageCode.lowercase().startsWith("es")
+            if (cleanName.isBlank() || cleanCode.isBlank()) {
+                _localUi.update {
+                    it.copy(
+                        snackbarMessage = if (isEs) "Completa el nombre de la función y el código USSD."
+                        else "Fill in both the function name and the USSD code."
+                    )
+                }
+                return@launch
+            }
+            container.settingsStore.update { current ->
+                val baseList = EtecsaPluginExecutor.effectiveUssdCodes(
+                    current,
+                    current.languageCode.lowercase().startsWith("es")
+                )
+                val updatedList = if (!existingId.isNullOrBlank() && baseList.any { it.id == existingId }) {
+                    baseList.map { entry ->
+                        if (entry.id == existingId) {
+                            entry.copy(
+                                functionName = cleanName,
+                                code = cleanCode,
+                                category = cleanCat
+                            )
+                        } else {
+                            entry
+                        }
+                    }
+                } else {
+                    baseList + EtecsaUssdEntry(
+                        id = UUID.randomUUID().toString(),
+                        code = cleanCode,
+                        functionName = cleanName,
+                        category = cleanCat
+                    )
+                }
+                current.copy(
+                    etecsaUssdCodes = updatedList,
+                    etecsaUssdCustomized = true
+                )
+            }
+            _localUi.update {
+                it.copy(
+                    snackbarMessage = if (isEs) "USSD guardado: $cleanName ($cleanCode)"
+                    else "USSD saved: $cleanName ($cleanCode)"
+                )
+            }
+        }
+    }
+
+    fun deleteEtecsaUssdCode(id: String) {
+        viewModelScope.launch {
+            container.settingsStore.update { current ->
+                val baseList = EtecsaPluginExecutor.effectiveUssdCodes(
+                    current,
+                    current.languageCode.lowercase().startsWith("es")
+                )
+                current.copy(
+                    etecsaUssdCodes = baseList.filterNot { it.id == id },
+                    etecsaUssdCustomized = true
+                )
+            }
+        }
+    }
+
+    fun restoreDefaultEtecsaUssdCodes() {
+        viewModelScope.launch {
+            val settings = container.settingsStore.settings.first()
+            val isEs = settings.languageCode.lowercase().startsWith("es")
+            container.settingsStore.update { current ->
+                current.copy(
+                    etecsaUssdCodes = emptyList(),
+                    etecsaUssdCustomized = false
+                )
+            }
+            _localUi.update {
+                it.copy(
+                    snackbarMessage = if (isEs) "Códigos USSD predeterminados restaurados"
+                    else "Default USSD codes restored"
+                )
+            }
+        }
+    }
+
     fun addEtecsaSpecialNumber(alias: String, phoneNumber: String) {
         val cleanAlias = alias.trim()
         val cleanPhone = phoneNumber.trim()
@@ -555,6 +691,104 @@ class ModelsViewModel(
     fun setBancaSelectedBank(bank: String) {
         viewModelScope.launch {
             container.settingsStore.update { it.copy(bancaSelectedBank = bank) }
+        }
+    }
+
+    fun saveBancaUssdCode(
+        existingId: String?,
+        functionName: String,
+        code: String,
+        keyword: String,
+        category: String
+    ) {
+        val cleanName = functionName.trim()
+        val cleanCode = code.trim()
+        val cleanKeyword = keyword.trim()
+        val cleanCat = category.trim().ifBlank { "custom" }
+        viewModelScope.launch {
+            val settings = container.settingsStore.settings.first()
+            val isEs = settings.languageCode.lowercase().startsWith("es")
+            if (cleanName.isBlank() || cleanCode.isBlank()) {
+                _localUi.update {
+                    it.copy(
+                        snackbarMessage = if (isEs) "Completa el nombre de la función y el código USSD."
+                        else "Fill in both the function name and the USSD code."
+                    )
+                }
+                return@launch
+            }
+            container.settingsStore.update { current ->
+                val baseList = BancaRemotaPluginExecutor.effectiveUssdCodes(
+                    current,
+                    current.languageCode.lowercase().startsWith("es")
+                )
+                val updatedList = if (!existingId.isNullOrBlank() && baseList.any { it.id == existingId }) {
+                    baseList.map { entry ->
+                        if (entry.id == existingId) {
+                            entry.copy(
+                                functionName = cleanName,
+                                code = cleanCode,
+                                keyword = cleanKeyword,
+                                category = cleanCat
+                            )
+                        } else {
+                            entry
+                        }
+                    }
+                } else {
+                    baseList + BancaUssdEntry(
+                        id = UUID.randomUUID().toString(),
+                        code = cleanCode,
+                        functionName = cleanName,
+                        keyword = cleanKeyword,
+                        category = cleanCat
+                    )
+                }
+                current.copy(
+                    bancaUssdCodes = updatedList,
+                    bancaUssdCustomized = true
+                )
+            }
+            _localUi.update {
+                it.copy(
+                    snackbarMessage = if (isEs) "USSD bancario guardado: $cleanName ($cleanCode)"
+                    else "Bank USSD saved: $cleanName ($cleanCode)"
+                )
+            }
+        }
+    }
+
+    fun deleteBancaUssdCode(id: String) {
+        viewModelScope.launch {
+            container.settingsStore.update { current ->
+                val baseList = BancaRemotaPluginExecutor.effectiveUssdCodes(
+                    current,
+                    current.languageCode.lowercase().startsWith("es")
+                )
+                current.copy(
+                    bancaUssdCodes = baseList.filterNot { it.id == id },
+                    bancaUssdCustomized = true
+                )
+            }
+        }
+    }
+
+    fun restoreDefaultBancaUssdCodes() {
+        viewModelScope.launch {
+            val settings = container.settingsStore.settings.first()
+            val isEs = settings.languageCode.lowercase().startsWith("es")
+            container.settingsStore.update { current ->
+                current.copy(
+                    bancaUssdCodes = emptyList(),
+                    bancaUssdCustomized = false
+                )
+            }
+            _localUi.update {
+                it.copy(
+                    snackbarMessage = if (isEs) "Códigos USSD bancarios predeterminados restaurados"
+                    else "Default bank USSD codes restored"
+                )
+            }
         }
     }
 
