@@ -102,6 +102,20 @@ abstract class AsistenteAiDatabase : RoomDatabase() {
                                 "sizeBytes = 1850000000 " +
                                 "WHERE id = 'sd_turbo_q4' AND downloadUrl LIKE '%leejet/SD-Turbo-gguf%'"
                         )
+                        sqliteDb.execSQL(
+                            "UPDATE local_models SET capability = 'IMAGE', family = 'Image', " +
+                                "runtimeEngine = 'stable-diffusion.cpp' " +
+                                "WHERE isCustomImport = 1 AND capability != 'IMAGE' AND (" +
+                                "LOWER(name) LIKE '%stable%diffusion%' OR LOWER(name) LIKE '%stable%difusion%' OR " +
+                                "LOWER(filePath) LIKE '%stable%diffusion%' OR LOWER(filePath) LIKE '%stable%difusion%' OR " +
+                                "LOWER(name) LIKE '%sd_turbo%' OR LOWER(name) LIKE '%sd-turbo%' OR " +
+                                "LOWER(filePath) LIKE '%sd_turbo%' OR LOWER(filePath) LIKE '%sd-turbo%' OR " +
+                                "LOWER(name) LIKE '%sdxl%' OR LOWER(filePath) LIKE '%sdxl%' OR " +
+                                "LOWER(name) LIKE '%sd-v1%' OR LOWER(name) LIKE '%sd_v1%' OR " +
+                                "LOWER(filePath) LIKE '%sd-v1%' OR LOWER(filePath) LIKE '%sd_v1%' OR " +
+                                "LOWER(name) LIKE '%diffusion%' OR LOWER(filePath) LIKE '%diffusion%' OR " +
+                                "LOWER(name) LIKE '%flux%' OR LOWER(filePath) LIKE '%flux%')"
+                        )
                     }
                 })
                 .build()

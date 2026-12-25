@@ -444,7 +444,13 @@ object HybridModelRouter {
             "cannot provide more details",
             "can't provide more details",
             "unable to elaborate",
-            "need more context"
+            "need more context",
+            "sigue los pasos de seguridad",
+            "sigue los pasos indicados",
+            "sigue los pasos correspondientes",
+            "sigue las instrucciones de seguridad",
+            "follow the security steps",
+            "follow the steps for your account"
         )
         return phrases.any { it in norm }
     }
@@ -481,6 +487,87 @@ object HybridModelRouter {
         )
     }
 
+    fun classifyEscalationLevel(prompt: String): LocalEscalationLevel {
+        val norm = normalizeText(prompt)
+        if (norm.isBlank()) return LocalEscalationLevel.NONE
+        val deepPhrases = listOf(
+            "aun mas contexto",
+            "todavia mas contexto",
+            "aun mas detalle",
+            "todavia mas detalle",
+            "mucho mas contexto",
+            "mucho mas detalle",
+            "mucho mas detallad",
+            "maximo detalle",
+            "maxima profundidad",
+            "mas a fondo",
+            "muy detallad",
+            "exhaustiv",
+            "completo y detallado",
+            "modo profundo",
+            "usa el modelo mas grande",
+            "modelo mas grande",
+            "sin recortar",
+            "even more context",
+            "even more detail",
+            "much more context",
+            "much more detail",
+            "maximum detail",
+            "deep dive",
+            "exhaustive",
+            "use the largest model",
+            "in full detail"
+        )
+        if (deepPhrases.any { it in norm }) return LocalEscalationLevel.DEEP
+        return if (isMoreContextRequest(prompt)) {
+            LocalEscalationLevel.STANDARD
+        } else {
+            LocalEscalationLevel.NONE
+        }
+    }
+
+    fun pickBestModelForFreeRam(
+        currentModel: LocalModelEntity,
+        readyModels: List<LocalModelEntity>,
+        freeRamProfile: DeviceHardwareProfile?,
+        intent: PromptIntent,
+        tightMargin: Boolean
+    ): LocalModelEntity? {
+        val candidates = readyModels.filter { candidate ->
+            if (candidate.id == currentModel.id) return@filter false
+            if (!candidate.isDownloaded) return@filter false
+            if (candidate.capability == ModelCapability.AUDIO.name ||
+                candidate.capability == ModelCapability.VOICE.name ||
+                candidate.capability == ModelCapability.IMAGE.name
+            ) {
+                return@filter false
+            }
+            val matchesCap = when (intent) {
+                PromptIntent.VISION -> candidate.supportsCapability(ModelCapability.VISION)
+                PromptIntent.IMAGE_GENERATION -> false
+                else -> candidate.supportsCapability(ModelCapability.CHAT)
+            }
+            if (!matchesCap) return@filter false
+            val biggerParams = candidate.parameterBillions > currentModel.parameterBillions + 0.15f
+            val biggerContextSameSize =
+                candidate.parameterBillions >= currentModel.parameterBillions - 0.1f &&
+                    candidate.contextLimit > currentModel.contextLimit
+            if (!(biggerParams || biggerContextSameSize)) return@filter false
+            // Models are measured AFTER unloading previous model(s), so currentlyLoadedModelSizeBytes = 0
+            DeviceAdvisor.hasSafeFreeRamToLoad(
+                model = candidate,
+                profile = freeRamProfile,
+                currentlyLoadedModelSizeBytes = 0L,
+                tightMargin = tightMargin
+            )
+        }
+        return candidates.maxWithOrNull(
+            compareBy<LocalModelEntity> { it.parameterBillions }
+                .thenBy { it.contextLimit }
+                .thenBy { it.sizeBytes }
+        )
+    }
+
     private fun normalizeText(text: String): String {
         val decomposed = java.text.Normalizer.normalize(text, java.text.Normalizer.Form.NFD)
         return decomposed.replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "").lowercase().trim()
@@ -488,4 +575,10 @@ object HybridModelRouter {
 
     private fun containsAny(text: String, vararg terms: String): Boolean =
         terms.any { it in text }
+}
+
+enum class LocalEscalationLevel {
+    NONE,
+    STANDARD,
+    DEEP
 }

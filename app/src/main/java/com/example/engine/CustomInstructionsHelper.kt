@@ -217,6 +217,7 @@ object CustomInstructionsHelper {
             }
             append("[CHAT TOPIC CONTINUITY]\n")
             append("Each chat is an ongoing topic. Resolve short follow-up replies (e.g., a currency, option, name, or \"yes\") using the previous User and Assistant messages so the user never has to repeat themselves. Never re-ask a question the user just answered. Respond directly in the user's language.\n")
+            append("When the user asks for steps, instructions, how to do something, or more detail, write out the actual numbered steps (1., 2., 3...) directly with concrete actions, menu names, or examples. Never answer with vague placeholders such as 'follow the security steps for your account' or 'sigue los pasos de seguridad'.\n")
 
             if (summary.isNotBlank()) {
                 append("\n[CURRENT CHAT TOPIC & EARLIER SUMMARY]\n")

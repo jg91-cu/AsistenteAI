@@ -715,16 +715,27 @@ class ModelsViewModel(
         }
     }
 
+    fun detectImportCapability(uri: Uri): ModelCapability {
+        val name = container.modelDownloadManager.peekFileName(uri)
+        return com.example.engine.ModelDownloadManager.detectCapability(name) ?: ModelCapability.CHAT
+    }
+
     fun importLocalModel(uri: Uri, capability: ModelCapability?) {
         viewModelScope.launch {
             _localUi.update { it.copy(isImportingModel = true) }
             container.modelDownloadManager.importLocalModel(uri, capability).fold(
                 onSuccess = { imported ->
+                    val importedCap = runCatching { ModelCapability.valueOf(imported.capability) }.getOrNull()
                     _localUi.update {
                         it.copy(
                             isImportingModel = false,
                             selectedTab = ModelsTab.MY_MODELS,
-                            snackbarMessage = "Importado: ${imported.name}"
+                            selectedCapabilityFilter = if (it.selectedCapabilityFilter == null || it.selectedCapabilityFilter == importedCap) {
+                                it.selectedCapabilityFilter
+                            } else {
+                                importedCap
+                            },
+                            snackbarMessage = "Importado en ${imported.capability}: ${imported.name}"
                         )
                     }
                 },

@@ -1163,48 +1163,105 @@ class ChatViewModel(
                         val canEscalateLocally = !isPluginServiceReq &&
                             !effectiveWantsImageGen &&
                             imgUri == null
-                        val devProfile = if (canEscalateLocally) {
+                        val escalationLevel = if (canEscalateLocally && history.size > 1) {
+                            HybridModelRouter.classifyEscalationLevel(promptForModel)
+                        } else {
+                            com.example.engine.LocalEscalationLevel.NONE
+                        }
+                        val wantsMoreContext = escalationLevel != com.example.engine.LocalEscalationLevel.NONE
+                        val isDeepEscalation = escalationLevel == com.example.engine.LocalEscalationLevel.DEEP
+                        val devProfileBefore = if (canEscalateLocally) {
                             runCatching { com.example.engine.DeviceAdvisor.inspect(context) }.getOrNull()
                         } else null
-                        val readyLargerCandidates = if (canEscalateLocally) {
+                        val readyLocalCandidates = if (canEscalateLocally) {
                             currentUi.downloadedLocalModels.filter { candidate ->
                                 candidate.isDownloaded &&
                                     candidate.filePath.isNotBlank() &&
                                     java.io.File(candidate.filePath).exists() &&
-                                    (settings.allowIncompatibleModels ||
-                                        com.example.engine.DeviceAdvisor.assessCompatibility(candidate, devProfile) !=
+                                    (isDeepEscalation || settings.allowIncompatibleModels ||
+                                        com.example.engine.DeviceAdvisor.assessCompatibility(candidate, devProfileBefore) !=
                                         com.example.engine.ModelCompatibilityTier.INCOMPATIBLE)
                             }
                         } else emptyList()
-                        val largerModel = if (canEscalateLocally) {
-                            HybridModelRouter.findLargerLocalModel(
+
+                        val previousChatModel = container.localInferenceEngine.state.value.loadedChatModel ?: decision.model
+                        val hadExtraLoadedModels = container.localInferenceEngine.state.value.loadedVisionModel != null ||
+                            container.localInferenceEngine.state.value.loadedImageModel != null
+
+                        // Level 1 & Level 2: unload FIRST, then measure real available RAM before choosing the largest model
+                        var measuredFreeRamProfile = devProfileBefore
+                        val selectedEscalationModel = when (escalationLevel) {
+                            com.example.engine.LocalEscalationLevel.DEEP -> {
+                                chatDao.upsertMessage(
+                                    assistantMsg.copy(
+                                        content = "Liberando memoria temporalmente para buscar el modelo más grande disponible...",
+                                        modelLabel = settings.agentName
+                                    )
+                                )
+                                measuredFreeRamProfile = container.localInferenceEngine.unloadAllForDeepEscalation()
+                                HybridModelRouter.pickBestModelForFreeRam(
+                                    currentModel = decision.model,
+                                    readyModels = readyLocalCandidates,
+                                    freeRamProfile = measuredFreeRamProfile,
+                                    intent = decision.intent,
+                                    tightMargin = true
+                                )
+                            }
+                            com.example.engine.LocalEscalationLevel.STANDARD -> {
+                                chatDao.upsertMessage(
+                                    assistantMsg.copy(
+                                        content = "Claro, revisando la memoria libre para darte una respuesta más detallada...",
+                                        modelLabel = settings.agentName
+                                    )
+                                )
+                                measuredFreeRamProfile = container.localInferenceEngine.unloadChatAndMeasureFreeRam()
+                                HybridModelRouter.pickBestModelForFreeRam(
+                                    currentModel = decision.model,
+                                    readyModels = readyLocalCandidates,
+                                    freeRamProfile = measuredFreeRamProfile,
+                                    intent = decision.intent,
+                                    tightMargin = false
+                                )
+                            }
+                            com.example.engine.LocalEscalationLevel.NONE -> null
+                        }
+
+                        val passiveLargerModel = if (!wantsMoreContext && canEscalateLocally) {
+                            HybridModelRouter.pickBestModelForFreeRam(
                                 currentModel = decision.model,
-                                readyModels = readyLargerCandidates,
-                                intent = decision.intent
+                                readyModels = readyLocalCandidates,
+                                freeRamProfile = devProfileBefore,
+                                intent = decision.intent,
+                                tightMargin = false
                             )
                         } else null
-                        val wantsMoreContext = canEscalateLocally &&
-                            history.size > 1 &&
-                            HybridModelRouter.isMoreContextRequest(promptForModel)
-                        val escalationStatusText =
-                            "Claro, estoy buscando mayor información para darte una respuesta más detallada..."
 
-                        val initialModel = if (wantsMoreContext && largerModel != null) largerModel else decision.model
+                        val detailedLocalSystemPrompt = if (wantsMoreContext ||
+                            Regex("""\b(paso|pasos|como|cómo|guia|guía|detallad|steps|how to|detailed)\b""", RegexOption.IGNORE_CASE)
+                                .containsMatchIn(promptForModel)
+                        ) {
+                            "$effectiveLocalSystemPrompt\n\n[DETAILED STEP-BY-STEP RULE]\nGive a complete, concrete, numbered step-by-step guide (1., 2., 3., ...) with exact menu names/actions/options. Do NOT reply with a one-sentence summary or vague phrases like 'sigue los pasos de seguridad'."
+                        } else {
+                            effectiveLocalSystemPrompt
+                        }
+
+                        val initialModel = selectedEscalationModel ?: decision.model
+                        val usedTightDeepMode = isDeepEscalation && selectedEscalationModel != null
                         val isImageTask = decision.intent == com.example.engine.PromptIntent.IMAGE_GENERATION ||
                             initialModel.capability == ModelCapability.IMAGE.name
                         val promptForLocalExecution = if (isImageTask) resolvedImagePrompt else promptForModel
                         modelLabel = initialModel.name
-                        if (isImageTask) {
+                        val statusText = when {
+                            isImageTask -> "Generando imagen para: **$promptForLocalExecution**..."
+                            usedTightDeepMode -> "Cargando **${initialModel.name}** en modo profundo (memoria justa) para una respuesta amplia..."
+                            wantsMoreContext && selectedEscalationModel != null ->
+                                "Claro, usando **${initialModel.name}** para darte una respuesta más detallada..."
+                            else -> ""
+                        }
+                        if (statusText.isNotBlank()) {
                             chatDao.upsertMessage(
                                 assistantMsg.copy(
-                                    content = "Generando imagen para: **$promptForLocalExecution**...",
-                                    modelLabel = modelLabel
-                                )
-                            )
-                        } else if (wantsMoreContext && largerModel != null) {
-                            chatDao.upsertMessage(
-                                assistantMsg.copy(
-                                    content = escalationStatusText,
+                                    content = statusText,
                                     modelLabel = modelLabel
                                 )
                             )
@@ -1212,39 +1269,40 @@ class ChatViewModel(
                             chatDao.upsertMessage(assistantMsg.copy(modelLabel = modelLabel))
                         }
                         try {
-                            val canEscalateAfterFirstReply = !wantsMoreContext && largerModel != null
+                            val canEscalateAfterFirstReply = !wantsMoreContext && passiveLargerModel != null
                             val firstReply = executeLocalModelInference(
                                 model = initialModel,
                                 session = session,
                                 prompt = promptForLocalExecution,
                                 imgUri = imgUri,
-                                systemPrompt = effectiveLocalSystemPrompt,
+                                systemPrompt = detailedLocalSystemPrompt,
                                 history = history,
                                 assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
                                 settings = settings,
                                 startMs = startMs,
-                                speakReply = speakReply,
-                                suppressTts = canEscalateAfterFirstReply,
-                                allowPluginExecution = isPluginServiceReq
+                                speakReply = speakReply && !usedTightDeepMode,
+                                suppressTts = canEscalateAfterFirstReply || usedTightDeepMode,
+                                allowPluginExecution = isPluginServiceReq,
+                                tightMemoryMode = usedTightDeepMode
                             )
                             val finalLocalReply = if (canEscalateAfterFirstReply &&
-                                largerModel != null &&
+                                passiveLargerModel != null &&
                                 HybridModelRouter.indicatesInsufficientContext(firstReply)
                             ) {
-                                modelLabel = largerModel.name
+                                modelLabel = passiveLargerModel.name
                                 chatDao.upsertMessage(
                                     assistantMsg.copy(
-                                        content = escalationStatusText,
+                                        content = "Claro, usando **${passiveLargerModel.name}** para darte una respuesta más detallada...",
                                         modelLabel = modelLabel
                                     )
                                 )
                                 try {
                                     executeLocalModelInference(
-                                        model = largerModel,
+                                        model = passiveLargerModel,
                                         session = session,
                                         prompt = promptForModel,
                                         imgUri = imgUri,
-                                        systemPrompt = effectiveLocalSystemPrompt,
+                                        systemPrompt = detailedLocalSystemPrompt,
                                         history = history,
                                         assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
                                         settings = settings,
@@ -1255,8 +1313,7 @@ class ChatViewModel(
                                     )
                                 } catch (ce: kotlinx.coroutines.CancellationException) {
                                     throw ce
-                                } catch (_: Exception) {
-                                    // Keep the first reply if loading the larger model fails (e.g. RAM pressure)
+                                } catch (_: Throwable) {
                                     modelLabel = initialModel.name
                                     chatDao.upsertMessage(
                                         assistantMsg.copy(
@@ -1271,10 +1328,30 @@ class ChatViewModel(
                                     firstReply
                                 }
                             } else {
-                                if (canEscalateAfterFirstReply && speakReply && exportRequest == null && firstReply.isNotBlank()) {
-                                    container.agentManager.speakAssistantReply(firstReply, forceSpeak = true)
+                                if (usedTightDeepMode && firstReply.isNotBlank() && exportRequest == null) {
+                                    val extraNote = if (hadExtraLoadedModels) {
+                                        "visión/imagen se recargarán cuando los uses"
+                                    } else {
+                                        "modelo de chat anterior restaurado"
+                                    }
+                                    val annotated = "$firstReply\n\n_Respuesta ampliada con **${initialModel.name}** ($extraNote)._"
+                                    chatDao.upsertMessage(
+                                        assistantMsg.copy(
+                                            content = annotated,
+                                            modelLabel = modelLabel,
+                                            latencyMs = System.currentTimeMillis() - startMs
+                                        )
+                                    )
+                                    if (speakReply) {
+                                        container.agentManager.speakAssistantReply(firstReply, forceSpeak = true)
+                                    }
+                                    annotated
+                                } else {
+                                    if (canEscalateAfterFirstReply && speakReply && exportRequest == null && firstReply.isNotBlank()) {
+                                        container.agentManager.speakAssistantReply(firstReply, forceSpeak = true)
+                                    }
+                                    firstReply
                                 }
-                                firstReply
                             }
                             if (exportRequest != null && finalLocalReply.isNotBlank()) {
                                 attachGeneratedDocument(
@@ -1287,18 +1364,22 @@ class ChatViewModel(
                             }
                         } catch (ce: kotlinx.coroutines.CancellationException) {
                             throw ce
-                        } catch (localErr: Exception) {
-                            if (wantsMoreContext && largerModel != null && initialModel.id == largerModel.id) {
-                                // Fallback to original model if the larger model could not be loaded
+                        } catch (localErr: Throwable) {
+                            if (wantsMoreContext && selectedEscalationModel != null && initialModel.id == selectedEscalationModel.id) {
                                 modelLabel = decision.model.name
-                                chatDao.upsertMessage(assistantMsg.copy(modelLabel = modelLabel))
+                                chatDao.upsertMessage(
+                                    assistantMsg.copy(
+                                        content = "No alcanzó la memoria RAM para cambiar a ${selectedEscalationModel.name}; respondiendo con ${decision.model.name}...",
+                                        modelLabel = modelLabel
+                                    )
+                                )
                                 try {
                                     val fallbackReply = executeLocalModelInference(
                                         model = decision.model,
                                         session = session,
                                         prompt = promptForModel,
                                         imgUri = imgUri,
-                                        systemPrompt = effectiveLocalSystemPrompt,
+                                        systemPrompt = detailedLocalSystemPrompt,
                                         history = history,
                                         assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
                                         settings = settings,
@@ -1317,26 +1398,38 @@ class ChatViewModel(
                                     }
                                 } catch (ce2: kotlinx.coroutines.CancellationException) {
                                     throw ce2
-                                } catch (_: Exception) {
-                                    val noCloudConnection = !HybridModelRouter.hasValidatedInternet(context) ||
-                                        decision.hasConfiguredCloudButUnreachable ||
-                                        currentUi.enabledCloudProviders.isEmpty()
-                                    if (noCloudConnection) {
-                                        saveCloudUnavailableResponse(assistantMsg, settings, appStrings.cloudUnavailableMessage, startMs, speakReply)
-                                        modelLabel = settings.agentName
-                                    } else {
-                                        throw localErr
-                                    }
+                                } catch (fallbackErr: Throwable) {
+                                    val msg = "No se pudo completar la respuesta local (${fallbackErr.message ?: "error de memoria o del modelo"})."
+                                    chatDao.upsertMessage(
+                                        assistantMsg.copy(
+                                            content = msg,
+                                            modelLabel = modelLabel,
+                                            isError = true,
+                                            latencyMs = System.currentTimeMillis() - startMs
+                                        )
+                                    )
                                 }
                             } else {
-                                val noCloudConnection = !HybridModelRouter.hasValidatedInternet(context) ||
-                                    decision.hasConfiguredCloudButUnreachable ||
-                                    currentUi.enabledCloudProviders.isEmpty()
-                                if (noCloudConnection) {
-                                    saveCloudUnavailableResponse(assistantMsg, settings, appStrings.cloudUnavailableMessage, startMs, speakReply)
-                                    modelLabel = settings.agentName
-                                } else {
-                                    throw localErr
+                                val msg = "No se pudo ejecutar el modelo local ${initialModel.name}: ${localErr.message ?: "memoria RAM insuficiente o error interno"}."
+                                chatDao.upsertMessage(
+                                    assistantMsg.copy(
+                                        content = msg,
+                                        modelLabel = modelLabel,
+                                        isError = true,
+                                        latencyMs = System.currentTimeMillis() - startMs
+                                    )
+                                )
+                            }
+                        } finally {
+                            // After Level 2 deep escalation, unload the giant model and restore only the previous chat model
+                            if (usedTightDeepMode && previousChatModel.id != initialModel.id) {
+                                runCatching {
+                                    container.localInferenceEngine.unloadChatAndMeasureFreeRam()
+                                    container.localInferenceEngine.loadModel(
+                                        model = previousChatModel,
+                                        settings = settings,
+                                        forceCapability = ModelCapability.CHAT
+                                    )
                                 }
                             }
                         }
@@ -1615,7 +1708,8 @@ class ChatViewModel(
         startMs: Long,
         speakReply: Boolean = false,
         suppressTts: Boolean = false,
-        allowPluginExecution: Boolean = false
+        allowPluginExecution: Boolean = false,
+        tightMemoryMode: Boolean = false
     ): String {
         val baseCap = runCatching { ModelCapability.valueOf(model.capability) }
             .getOrDefault(ModelCapability.CHAT)
@@ -1633,7 +1727,12 @@ class ChatViewModel(
             ModelCapability.AUDIO, ModelCapability.VOICE -> false
         }
         if (needsLoad) {
-            container.localInferenceEngine.loadModel(model, settings, forceCapability = targetCap).getOrThrow()
+            container.localInferenceEngine.loadModel(
+                model = model,
+                settings = settings,
+                forceCapability = targetCap,
+                tightMemoryMode = tightMemoryMode
+            ).getOrThrow()
         }
 
         return when {
@@ -1674,7 +1773,8 @@ class ChatViewModel(
                     systemPrompt = systemPrompt,
                     conversationContext = contextBlock,
                     userPrompt = prompt,
-                    settings = settings
+                    settings = settings,
+                    tightMemoryMode = tightMemoryMode
                 )
                 try {
                     collectAndPersistStream(
@@ -1692,7 +1792,8 @@ class ChatViewModel(
                         systemPrompt = systemPrompt,
                         conversationContext = contextBlock,
                         userPrompt = prompt,
-                        settings = settings.copy(temperature = settings.temperature.coerceAtMost(0.35f))
+                        settings = settings.copy(temperature = settings.temperature.coerceAtMost(0.35f)),
+                        tightMemoryMode = tightMemoryMode
                     )
                     collectAndPersistStream(
                         tokenFlow = retryFlow,

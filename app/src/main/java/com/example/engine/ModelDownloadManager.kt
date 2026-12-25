@@ -731,7 +731,7 @@ class ModelDownloadManager(
 
                     val resolvedCap = manifest?.capability
                         ?: if (mmprojFile != null) ModelCapability.VISION.name
-                        else (capability ?: ModelCapability.CHAT).name
+                        else (capability ?: detectCapability(originalName) ?: detectCapability(mainFile.name) ?: ModelCapability.CHAT).name
                     val resolvedEngine = manifest?.runtimeEngine
                         ?: when (ModelCapability.valueOf(resolvedCap)) {
                             ModelCapability.IMAGE -> "stable-diffusion.cpp"
@@ -776,7 +776,7 @@ class ModelDownloadManager(
                     }
                 } ?: error("Could not read selected model file.")
 
-                val resolvedCap = capability ?: ModelCapability.CHAT
+                val resolvedCap = capability ?: detectCapability(originalName) ?: ModelCapability.CHAT
                 val family = detectFamily(originalName)
                 val quant = detectQuantization(originalName)
                 val engine = when (resolvedCap) {
@@ -1219,6 +1219,8 @@ class ModelDownloadManager(
         _downloads.update { it - modelId }
     }
 
+    fun peekFileName(uri: Uri): String = resolveFileName(uri)
+
     private fun resolveFileName(uri: Uri): String {
         var result: String? = null
         if (uri.scheme == "content") {
@@ -1235,6 +1237,7 @@ class ModelDownloadManager(
     private fun detectFamily(name: String): String {
         val lower = name.lowercase()
         return when {
+            detectCapability(name) == ModelCapability.IMAGE -> "Image"
             "llama" in lower -> "Llama"
             "qwen" in lower -> "Qwen"
             "gemma" in lower -> "Gemma"
@@ -1244,7 +1247,6 @@ class ModelDownloadManager(
             "kimi" in lower || "moonlight" in lower -> "Kimi"
             "deepseek" in lower -> "DeepSeek"
             "whisper" in lower || "sherpa" in lower || "reconocimiento" in lower -> "Sherpa-ONNX"
-            "sd" in lower || "diffusion" in lower -> "Image"
             else -> "Llama"
         }
     }
@@ -1269,5 +1271,27 @@ class ModelDownloadManager(
         private const val MANIFEST_ENTRY = "privateai_manifest.json"
         private const val SILERO_VAD_URL =
             "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/silero_vad.onnx"
+
+        private val imageModelRegex = Regex(
+            """(?i)(stable[\s._-]*diff?usion|sd[\s._-]*turbo|sdxl|sd[\s._-]*v?1[\s._-]*5|sd[\s._-]*v?2|sd[\s._-]*3|flux[\s._-]|dreamshaper|realistic[\s._-]*vision|juggernaut|pony[\s._-]*diffusion|txt2img|text2img|inpaint)"""
+        )
+        private val visionModelRegex = Regex(
+            """(?i)(mmproj|llava|smolvlm|moondream|minicpm[\s._-]*v|qwen\d*(?:\.\d+)?[\s._-]*vl|pixtral|internvl)"""
+        )
+        private val voiceModelRegex = Regex(
+            """(?i)(whisper|sherpa|zipformer|paraformer|silero[\s._-]*vad)"""
+        )
+
+        fun detectCapability(fileName: String): ModelCapability? {
+            val clean = java.text.Normalizer.normalize(fileName, java.text.Normalizer.Form.NFD)
+                .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
+                .lowercase()
+            return when {
+                imageModelRegex.containsMatchIn(clean) -> ModelCapability.IMAGE
+                visionModelRegex.containsMatchIn(clean) -> ModelCapability.VISION
+                voiceModelRegex.containsMatchIn(clean) -> ModelCapability.VOICE
+                else -> null
+            }
+        }
     }
 }

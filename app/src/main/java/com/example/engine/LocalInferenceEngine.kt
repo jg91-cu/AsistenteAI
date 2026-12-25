@@ -13,12 +13,15 @@ import com.llamatik.library.platform.MultimodalBridge
 import com.llamatik.library.platform.StableDiffusionBridge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.channels.awaitClose
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.callbackFlow
 import kotlinx.coroutines.flow.flowOn
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -36,6 +39,7 @@ data class LoadedEngineState(
 
 class LocalInferenceEngine(private val context: Context) {
 
+    private val engineMutex = Mutex()
     private val _state = MutableStateFlow(LoadedEngineState())
     val state: StateFlow<LoadedEngineState> = _state.asStateFlow()
 
@@ -46,47 +50,91 @@ class LocalInferenceEngine(private val context: Context) {
     suspend fun loadModel(
         model: LocalModelEntity,
         settings: AppSettings,
-        forceCapability: ModelCapability? = null
+        forceCapability: ModelCapability? = null,
+        tightMemoryMode: Boolean = false
     ): Result<Unit> =
         withContext(Dispatchers.IO) {
-            runCatching {
-                val file = File(model.filePath)
-                if (!file.exists()) {
-                    error("Model file missing at ${model.filePath}")
-                }
-                _state.value = _state.value.copy(
-                    isLoading = true,
-                    loadingModelName = model.name,
-                    lastError = null
-                )
-
-                val capability = forceCapability ?: runCatching {
-                    ModelCapability.valueOf(model.capability)
-                }.getOrDefault(ModelCapability.CHAT)
-
-                when (capability) {
-                    ModelCapability.CHAT -> {
-                        LlamaBridge.shutdown()
-                        LlamaBridge.updateGenerateParams(
-                            temperature = settings.temperature,
-                            maxTokens = settings.maxTokens,
-                            topP = settings.topP,
-                            topK = settings.topK,
-                            repeatPenalty = settings.repeatPenalty,
-                            contextLength = settings.contextSize,
-                            numThreads = settings.threadCount,
-                            batchSize = 512,
-                            useMmap = true,
-                            flashAttention = true
-                        )
-                        val ok = LlamaBridge.initGenerateModel(model.filePath)
-                        if (!ok) error("LlamaBridge failed to initialize ${model.name}")
-                        _state.value = _state.value.copy(
-                            loadedChatModel = model,
-                            isLoading = false,
-                            loadingModelName = ""
-                        )
+            engineMutex.withLock {
+                runCatching {
+                    val file = File(model.filePath)
+                    if (!file.exists()) {
+                        error("Model file missing at ${model.filePath}")
                     }
+                    _state.value = _state.value.copy(
+                        isLoading = true,
+                        loadingModelName = model.name,
+                        lastError = null
+                    )
+
+                    val capability = forceCapability ?: runCatching {
+                        ModelCapability.valueOf(model.capability)
+                    }.getOrDefault(ModelCapability.CHAT)
+
+                    when (capability) {
+                        ModelCapability.CHAT -> {
+                            val prevChatBytes = _state.value.loadedChatModel?.sizeBytes ?: 0L
+                            val profileBefore = runCatching { DeviceAdvisor.inspect(context) }.getOrNull()
+                            val modelSizeGb = model.sizeBytes.toFloat() / (1024f * 1024f * 1024f)
+                            val reclaimableOtherBytes = if (tightMemoryMode || (profileBefore != null &&
+                                profileBefore.availableRamGb < (modelSizeGb * 1.8f + 0.8f))
+                            ) {
+                                (_state.value.loadedVisionModel?.sizeBytes ?: 0L) +
+                                    (_state.value.loadedImageModel?.sizeBytes ?: 0L)
+                            } else 0L
+
+                            if (!DeviceAdvisor.hasSafeFreeRamToLoad(
+                                    model = model,
+                                    profile = profileBefore,
+                                    currentlyLoadedModelSizeBytes = prevChatBytes + reclaimableOtherBytes,
+                                    tightMargin = tightMemoryMode
+                                )
+                            ) {
+                                val availStr = profileBefore?.let { String.format("%.1f GB", it.availableRamGb) } ?: "poca"
+                                error("RAM libre insuficiente ($availStr) para cargar ${model.name} sin cerrar la app.")
+                            }
+
+                            _state.value = _state.value.copy(loadedChatModel = null)
+                            runCatching { LlamaBridge.shutdown() }
+                            if (reclaimableOtherBytes > 0L) {
+                                runCatching { MultimodalBridge.release() }
+                                runCatching { StableDiffusionBridge.release() }
+                                _state.value = _state.value.copy(
+                                    loadedVisionModel = null,
+                                    loadedImageModel = null
+                                )
+                            }
+                            if (prevChatBytes > 0L || reclaimableOtherBytes > 0L) {
+                                System.gc()
+                                delay(160L)
+                            }
+
+                            val profileAfter = runCatching { DeviceAdvisor.inspect(context) }.getOrNull()
+                            val (safeCtx, safeBatch) = DeviceAdvisor.safeRuntimeParams(
+                                desiredContextSize = settings.contextSize,
+                                desiredBatchSize = 512,
+                                profile = profileAfter,
+                                tightMemoryMode = tightMemoryMode
+                            )
+                            LlamaBridge.updateGenerateParams(
+                                temperature = settings.temperature,
+                                maxTokens = settings.maxTokens,
+                                topP = settings.topP,
+                                topK = settings.topK,
+                                repeatPenalty = settings.repeatPenalty,
+                                contextLength = safeCtx,
+                                numThreads = settings.threadCount,
+                                batchSize = safeBatch,
+                                useMmap = true,
+                                flashAttention = !tightMemoryMode && safeCtx >= 2048
+                            )
+                            val ok = LlamaBridge.initGenerateModel(model.filePath)
+                            if (!ok) error("LlamaBridge failed to initialize ${model.name}")
+                            _state.value = _state.value.copy(
+                                loadedChatModel = model,
+                                isLoading = false,
+                                loadingModelName = ""
+                            )
+                        }
 
                     ModelCapability.VISION -> {
                         val mmproj = model.mmprojPath.takeIf { it.isNotBlank() && File(it).exists() }
@@ -126,12 +174,13 @@ class LocalInferenceEngine(private val context: Context) {
                         )
                     }
                 }
-            }.onFailure { err ->
-                _state.value = _state.value.copy(
-                    isLoading = false,
-                    loadingModelName = "",
-                    lastError = err.message
-                )
+                }.onFailure { err ->
+                    _state.value = _state.value.copy(
+                        isLoading = false,
+                        loadingModelName = "",
+                        lastError = err.message
+                    )
+                }
             }
         }
 
@@ -147,11 +196,34 @@ class LocalInferenceEngine(private val context: Context) {
         _state.value = LoadedEngineState()
     }
 
+    suspend fun unloadChatAndMeasureFreeRam(): DeviceHardwareProfile? = withContext(Dispatchers.IO) {
+        engineMutex.withLock {
+            _state.value = _state.value.copy(loadedChatModel = null)
+            runCatching { LlamaBridge.shutdown() }
+            System.gc()
+            delay(180L)
+            runCatching { DeviceAdvisor.inspect(context) }.getOrNull()
+        }
+    }
+
+    suspend fun unloadAllForDeepEscalation(): DeviceHardwareProfile? = withContext(Dispatchers.IO) {
+        engineMutex.withLock {
+            _state.value = LoadedEngineState()
+            runCatching { LlamaBridge.shutdown() }
+            runCatching { MultimodalBridge.release() }
+            runCatching { StableDiffusionBridge.release() }
+            System.gc()
+            delay(240L)
+            runCatching { DeviceAdvisor.inspect(context) }.getOrNull()
+        }
+    }
+
     fun streamChat(
         systemPrompt: String,
         conversationContext: String,
         userPrompt: String,
-        settings: AppSettings
+        settings: AppSettings,
+        tightMemoryMode: Boolean = false
     ): Flow<String> = callbackFlow {
         val loaded = _state.value.loadedChatModel
         if (loaded == null) {
@@ -159,17 +231,24 @@ class LocalInferenceEngine(private val context: Context) {
             return@callbackFlow
         }
 
+        val profile = runCatching { DeviceAdvisor.inspect(context) }.getOrNull()
+        val (safeCtx, safeBatch) = DeviceAdvisor.safeRuntimeParams(
+            desiredContextSize = settings.contextSize,
+            desiredBatchSize = 512,
+            profile = profile,
+            tightMemoryMode = tightMemoryMode
+        )
         LlamaBridge.updateGenerateParams(
             temperature = settings.temperature,
             maxTokens = settings.maxTokens,
             topP = settings.topP,
             topK = settings.topK,
             repeatPenalty = settings.repeatPenalty,
-            contextLength = settings.contextSize,
+            contextLength = safeCtx,
             numThreads = settings.threadCount,
-            batchSize = 512,
+            batchSize = safeBatch,
             useMmap = true,
-            flashAttention = true
+            flashAttention = !tightMemoryMode && safeCtx >= 2048
         )
 
         LlamaBridge.generateStreamWithContext(

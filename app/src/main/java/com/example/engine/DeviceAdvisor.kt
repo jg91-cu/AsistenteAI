@@ -101,6 +101,65 @@ object DeviceAdvisor {
         return assessCompatibility(model, profile) != ModelCompatibilityTier.INCOMPATIBLE
     }
 
+    /**
+     * Checks live free RAM (not just total device RAM) before loading a model so
+     * switching from a small model (e.g. LFM2.5 1.2B) to a large one (e.g. Qwen2.5 3B)
+     * does not trigger a native OOM crash or infinite swap hang.
+     */
+    fun hasSafeFreeRamToLoad(
+        model: LocalModelEntity,
+        profile: DeviceHardwareProfile?,
+        currentlyLoadedModelSizeBytes: Long = 0L,
+        tightMargin: Boolean = false
+    ): Boolean {
+        if (profile == null) return true
+        val modelSizeGb = if (model.sizeBytes > 0L) {
+            model.sizeBytes.toFloat() / (1024f * 1024f * 1024f)
+        } else {
+            (model.parameterBillions * 0.68f).coerceAtLeast(0.4f)
+        }
+        // Small models (<1.0 GB) are generally safe to load on supported devices
+        if (modelSizeGb <= 1.0f) return true
+        val reclaimableGb = (currentlyLoadedModelSizeBytes.toFloat() / (1024f * 1024f * 1024f)).coerceAtLeast(0f)
+        val effectiveFreeGb = profile.availableRamGb + (reclaimableGb * 0.75f)
+        val requiredFreeGb = if (tightMargin) {
+            // Level 2 ("aún más contexto"): keep ~450 MB OS cushion so Android LMK doesn't kill the app
+            modelSizeGb * 1.15f + 0.45f
+        } else {
+            // Level 1 / standard safe margin
+            modelSizeGb * 1.35f + 0.55f
+        }
+        return effectiveFreeGb >= requiredFreeGb
+    }
+
+    /**
+     * Caps context size and batch size based on live available RAM to prevent native OOM kills.
+     */
+    fun safeRuntimeParams(
+        desiredContextSize: Int,
+        desiredBatchSize: Int,
+        profile: DeviceHardwareProfile?,
+        tightMemoryMode: Boolean = false
+    ): Pair<Int, Int> {
+        if (profile == null) return desiredContextSize to desiredBatchSize
+        val avail = profile.availableRamGb
+        val safeCtx = when {
+            tightMemoryMode && avail < 2.8f -> desiredContextSize.coerceAtMost(1024)
+            tightMemoryMode -> desiredContextSize.coerceAtMost(2048)
+            avail < 2.2f -> desiredContextSize.coerceAtMost(1024)
+            avail < 3.2f -> desiredContextSize.coerceAtMost(2048)
+            else -> desiredContextSize
+        }
+        val safeBatch = when {
+            tightMemoryMode && avail < 2.8f -> desiredBatchSize.coerceAtMost(128)
+            tightMemoryMode -> desiredBatchSize.coerceAtMost(256)
+            avail < 2.2f -> desiredBatchSize.coerceAtMost(128)
+            avail < 3.2f -> desiredBatchSize.coerceAtMost(256)
+            else -> desiredBatchSize
+        }
+        return safeCtx to safeBatch
+    }
+
     private data class Quad(
         val quant: String,
         val maxParams: Float,
