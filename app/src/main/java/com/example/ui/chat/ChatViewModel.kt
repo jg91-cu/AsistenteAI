@@ -43,10 +43,15 @@ import com.example.engine.ParsedDocument
 import com.example.engine.ToolTagSanitizer
 import com.example.engine.WebSearchLogic
 import com.example.ui.i18n.stringsForLanguage
+import com.example.data.prefs.AgentVoiceGender
+import com.example.ui.components.AssistantActivityKind
+import com.example.ui.components.AssistantActivityState
 import com.example.agent.AgentStatus
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -85,6 +90,8 @@ data class ChatUiState(
     val agentEnabled: Boolean = true,
     val agentBackgroundEnabled: Boolean = false,
     val agentName: String = "Asistente",
+    val agentVoiceGender: AgentVoiceGender = AgentVoiceGender.MALE,
+    val assistantActivity: AssistantActivityState? = null,
     val agentRuntimeState: AgentRuntimeState = AgentRuntimeState(),
     val speechRecognitionMode: SpeechRecognitionMode = SpeechRecognitionMode.ANDROID_GOOGLE,
     val activeOfflineSttModel: LocalModelEntity? = null,
@@ -191,6 +198,7 @@ class ChatViewModel(
             agentEnabled = settings.agentEnabled,
             agentBackgroundEnabled = settings.agentBackgroundEnabled,
             agentName = settings.agentName,
+            agentVoiceGender = settings.agentVoiceGender,
             agentRuntimeState = agentState,
             speechRecognitionMode = settings.speechRecognitionMode,
             activeOfflineSttModel = activeSttModel,
@@ -533,7 +541,17 @@ class ChatViewModel(
     fun stopGeneration() {
         generationJob?.cancel()
         container.localInferenceEngine.cancelActiveGeneration()
-        _localUi.update { it.copy(isGenerating = false, streamingMessageId = null) }
+        _localUi.update { it.copy(isGenerating = false, streamingMessageId = null, assistantActivity = null) }
+    }
+
+    private fun setAssistantActivity(
+        kind: AssistantActivityKind,
+        label: String,
+        detail: String = ""
+    ) {
+        _localUi.update {
+            it.copy(assistantActivity = AssistantActivityState(kind = kind, label = label, detail = detail))
+        }
     }
 
     fun sendMessage(
@@ -681,7 +699,14 @@ class ChatViewModel(
                     pendingDocument = null,
                     isGenerating = true,
                     liveTokensPerSec = 0f,
-                    statusNotice = effectiveNotice
+                    statusNotice = effectiveNotice,
+                    assistantActivity = when {
+                        doc != null -> AssistantActivityState(AssistantActivityKind.ANALYZING_MEDIA, "Leyendo documento", doc.fileName)
+                        imgUri != null -> AssistantActivityState(AssistantActivityKind.ANALYZING_MEDIA, "Analizando imagen")
+                        currentUi.imageGenerationMode || trimmed.startsWith("/imagine ") ->
+                            AssistantActivityState(AssistantActivityKind.PAINTING_IMAGE, "Preparando lienzo")
+                        else -> AssistantActivityState(AssistantActivityKind.THINKING_READING, "Pensando")
+                    }
                 )
             }
 
@@ -807,7 +832,8 @@ class ChatViewModel(
                     isGenerating = true,
                     liveTokensPerSec = 0f,
                     streamingMessageId = assistantMsg.id,
-                    statusNotice = null
+                    statusNotice = null,
+                    assistantActivity = AssistantActivityState(AssistantActivityKind.THINKING_READING, "Pensando")
                 )
             }
 
@@ -915,6 +941,9 @@ class ChatViewModel(
                 return
             }
             val directPlugin = if (imgUri == null && !hasDocument && !effectiveWantsImageGen && exportRequest == null) {
+                if (isPluginServiceReq) {
+                    setAssistantActivity(AssistantActivityKind.RUNNING_PLUGIN, "Ejecutando plugin")
+                }
                 val devRes = container.devicePluginExecutor.tryHandleDirectCommand(promptForModel, settings)
                 when {
                     devRes.handled -> devRes
@@ -1018,6 +1047,11 @@ class ChatViewModel(
                     HybridModelRouter.hasValidatedInternet(context) &&
                     WebSearchLogic.needsWebSearch(promptForModel)
                 ) {
+                    setAssistantActivity(
+                        kind = AssistantActivityKind.WEB_SEARCHING,
+                        label = "Buscando en Internet",
+                        detail = promptForModel.take(48)
+                    )
                     chatDao.upsertMessage(
                         assistantMsg.copy(
                             content = "Buscando información actualizada en internet...",
@@ -1192,6 +1226,7 @@ class ChatViewModel(
                         var measuredFreeRamProfile = devProfileBefore
                         val selectedEscalationModel = when (escalationLevel) {
                             com.example.engine.LocalEscalationLevel.DEEP -> {
+                                setAssistantActivity(AssistantActivityKind.LOADING_MODEL, "Liberando memoria", "Buscando el modelo más amplio")
                                 chatDao.upsertMessage(
                                     assistantMsg.copy(
                                         content = "Liberando memoria temporalmente para buscar el modelo más grande disponible...",
@@ -1208,6 +1243,7 @@ class ChatViewModel(
                                 )
                             }
                             com.example.engine.LocalEscalationLevel.STANDARD -> {
+                                setAssistantActivity(AssistantActivityKind.LOADING_MODEL, "Revisando memoria libre")
                                 chatDao.upsertMessage(
                                     assistantMsg.copy(
                                         content = "Claro, revisando la memoria libre para darte una respuesta más detallada...",
@@ -1252,10 +1288,18 @@ class ChatViewModel(
                         val promptForLocalExecution = if (isImageTask) resolvedImagePrompt else promptForModel
                         modelLabel = initialModel.name
                         val statusText = when {
-                            isImageTask -> "Generando imagen para: **$promptForLocalExecution**..."
-                            usedTightDeepMode -> "Cargando **${initialModel.name}** en modo profundo (memoria justa) para una respuesta amplia..."
-                            wantsMoreContext && selectedEscalationModel != null ->
+                            isImageTask -> {
+                                setAssistantActivity(AssistantActivityKind.LOADING_MODEL, "Preparando ${initialModel.name}")
+                                "Liberando memoria y preparando **${initialModel.name}** para crear: **$promptForLocalExecution**..."
+                            }
+                            usedTightDeepMode -> {
+                                setAssistantActivity(AssistantActivityKind.LOADING_MODEL, "Cargando ${initialModel.name}", "Modo profundo")
+                                "Cargando **${initialModel.name}** en modo profundo (memoria justa) para una respuesta amplia..."
+                            }
+                            wantsMoreContext && selectedEscalationModel != null -> {
+                                setAssistantActivity(AssistantActivityKind.LOADING_MODEL, "Cargando ${initialModel.name}")
                                 "Claro, usando **${initialModel.name}** para darte una respuesta más detallada..."
+                            }
                             else -> ""
                         }
                         if (statusText.isNotBlank()) {
@@ -1463,6 +1507,7 @@ class ChatViewModel(
                 it.copy(
                     isGenerating = false,
                     streamingMessageId = null,
+                    assistantActivity = null,
                     imageGenerationMode = false,
                     isOnline = HybridModelRouter.isNetworkConnected(context)
                 )
@@ -1556,6 +1601,7 @@ class ChatViewModel(
             return
         }
 
+        setAssistantActivity(AssistantActivityKind.ANALYZING_MEDIA, "Analizando tu foto")
         chatDao.upsertMessage(
             assistantMsg.copy(
                 content = "Analizando tu foto para aplicar los cambios...",
@@ -1676,7 +1722,13 @@ class ChatViewModel(
             ).getOrThrow()
         }
 
-        val outputPath = container.localInferenceEngine.generateImageLocally(combinedPrompt).getOrThrow()
+        val outputPath = runLocalImageGenerationWithProgress(
+            imagePrompt = combinedPrompt,
+            displayLabel = userInstruction,
+            assistantMsg = assistantMsg.copy(modelLabel = chainLabel),
+            modelName = imageModel.name,
+            startMs = startMs
+        )
         val elapsed = System.currentTimeMillis() - startMs
         val finalText = "Imagen recreada a partir de tu foto para: **$userInstruction**\n\n_Nota: es una recreación generada desde el análisis visual de tu foto (no edición píxel a píxel)._"
         chatDao.upsertMessage(
@@ -1727,18 +1779,28 @@ class ChatViewModel(
             ModelCapability.AUDIO, ModelCapability.VOICE -> false
         }
         if (needsLoad) {
+            setAssistantActivity(AssistantActivityKind.LOADING_MODEL, "Cargando ${model.name}")
             container.localInferenceEngine.loadModel(
                 model = model,
                 settings = settings,
                 forceCapability = targetCap,
                 tightMemoryMode = tightMemoryMode
             ).getOrThrow()
+            if (targetCap == ModelCapability.CHAT) {
+                setAssistantActivity(AssistantActivityKind.THINKING_READING, "Pensando")
+            }
         }
 
         return when {
             targetCap == ModelCapability.IMAGE -> {
                 val imgPrompt = prompt.removePrefix("/imagine ").trim()
-                val path = container.localInferenceEngine.generateImageLocally(imgPrompt).getOrThrow()
+                val path = runLocalImageGenerationWithProgress(
+                    imagePrompt = imgPrompt,
+                    displayLabel = imgPrompt,
+                    assistantMsg = assistantMsg,
+                    modelName = model.name,
+                    startMs = startMs
+                )
                 val elapsed = System.currentTimeMillis() - startMs
                 val txt = "Imagen generada para: **$imgPrompt**"
                 chatDao.upsertMessage(
@@ -1751,6 +1813,7 @@ class ChatViewModel(
                 txt
             }
             imgUri != null && targetCap == ModelCapability.VISION -> {
+                setAssistantActivity(AssistantActivityKind.ANALYZING_MEDIA, "Analizando imagen", model.name)
                 val text = container.localInferenceEngine.analyzeImageLocally(
                     imageUri = imgUri,
                     prompt = prompt.ifBlank { "Describe this image in detail." }
@@ -1808,6 +1871,57 @@ class ChatViewModel(
         }
     }
 
+    private suspend fun runLocalImageGenerationWithProgress(
+        imagePrompt: String,
+        displayLabel: String,
+        assistantMsg: ChatMessageEntity,
+        modelName: String,
+        startMs: Long
+    ): String = coroutineScope {
+        val paramsRef = java.util.concurrent.atomic.AtomicReference<com.example.engine.ImageGenRuntimeParams?>(null)
+        setAssistantActivity(AssistantActivityKind.PAINTING_IMAGE, "Pintando imagen", modelName)
+        val tickerJob = launch(Dispatchers.IO) {
+            while (true) {
+                delay(4_000L)
+                val elapsedSec = ((System.currentTimeMillis() - startMs) / 1000L).coerceAtLeast(1L)
+                val p = paramsRef.get()
+                val spec = if (p != null) {
+                    "${p.width}×${p.height}, ${p.steps} pasos, CPU (${p.threads} hilos)"
+                } else {
+                    "CPU"
+                }
+                setAssistantActivity(
+                    kind = AssistantActivityKind.PAINTING_IMAGE,
+                    label = "Pintando imagen",
+                    detail = "$spec • ${elapsedSec} s"
+                )
+                chatDao.upsertMessage(
+                    assistantMsg.copy(
+                        content = "Generando imagen con **$modelName** para: **$displayLabel**\n\n_Modo seguro: $spec • ${elapsedSec} s transcurridos..._"
+                    )
+                )
+            }
+        }
+        try {
+            container.localInferenceEngine.generateImageLocally(
+                prompt = imagePrompt,
+                onParamsSelected = { selected ->
+                    paramsRef.set(selected)
+                    setAssistantActivity(
+                        kind = AssistantActivityKind.PAINTING_IMAGE,
+                        label = "Pintando imagen",
+                        detail = "${selected.width}×${selected.height}, ${selected.steps} pasos • CPU"
+                    )
+                }
+            ).getOrThrow()
+        } finally {
+            tickerJob.cancel()
+            kotlinx.coroutines.withContext(kotlinx.coroutines.NonCancellable) {
+                tickerJob.join()
+            }
+        }
+    }
+
     private suspend fun saveCloudUnavailableResponse(
         assistantMsg: ChatMessageEntity,
         settings: AppSettings,
@@ -1844,6 +1958,9 @@ class ChatViewModel(
         tokenFlow.collect { delta ->
             buffer.append(delta)
             chunkCount++
+            if (chunkCount == 1) {
+                setAssistantActivity(AssistantActivityKind.WRITING, "Escribiendo respuesta")
+            }
             val now = System.currentTimeMillis()
             val elapsedSec = ((now - startMs).coerceAtLeast(1L)) / 1000f
             val tps = chunkCount / elapsedSec

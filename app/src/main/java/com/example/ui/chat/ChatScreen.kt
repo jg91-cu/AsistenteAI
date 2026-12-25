@@ -165,6 +165,9 @@ import com.example.data.local.CloudProviderEntity
 import com.example.data.local.CloudProviderType
 import com.example.data.local.MessageRole
 import com.example.data.local.ModelCapability
+import com.example.data.prefs.AgentVoiceGender
+import com.example.ui.components.AssistantActivityBanner
+import com.example.ui.components.AssistantActivityState
 import com.example.data.prefs.SpeechRecognitionMode
 import com.example.engine.BancaRemotaPluginExecutor
 import com.example.engine.BancaWorkflowPhase
@@ -624,6 +627,8 @@ fun ChatScreen(
                                     isStreaming = uiState.streamingMessageId == msg.id,
                                     isGenerating = uiState.isGenerating,
                                     liveTps = if (uiState.streamingMessageId == msg.id) uiState.liveTokensPerSec else msg.tokensPerSec,
+                                    assistantActivity = if (uiState.streamingMessageId == msg.id) uiState.assistantActivity else null,
+                                    agentVoiceGender = uiState.agentVoiceGender,
                                     showGoToModelsAction = !uiState.hasConfiguredModels &&
                                         msg.role == MessageRole.ASSISTANT.name &&
                                         !msg.isError &&
@@ -1177,6 +1182,8 @@ private fun ChatMessageBubble(
     isStreaming: Boolean,
     isGenerating: Boolean,
     liveTps: Float,
+    assistantActivity: AssistantActivityState? = null,
+    agentVoiceGender: AgentVoiceGender = AgentVoiceGender.MALE,
     showGoToModelsAction: Boolean = false,
     mediaAction: ChatMediaAction? = null,
     isFlashlightOn: Boolean = false,
@@ -1274,6 +1281,19 @@ private fun ChatMessageBubble(
                         color = MaterialTheme.colorScheme.onPrimaryContainer
                     )
                 } else {
+                    AnimatedVisibility(
+                        visible = isStreaming && assistantActivity != null,
+                        enter = expandVertically() + fadeIn(),
+                        exit = shrinkVertically() + fadeOut()
+                    ) {
+                        if (assistantActivity != null) {
+                            AssistantActivityBanner(
+                                activity = assistantActivity,
+                                gender = agentVoiceGender,
+                                modifier = Modifier.padding(bottom = 4.dp)
+                            )
+                        }
+                    }
                     val sanitized = remember(message.content) { ToolTagSanitizer.strip(message.content) }
                     if (sanitized.isNotBlank()) {
                         MarkdownMessageText(

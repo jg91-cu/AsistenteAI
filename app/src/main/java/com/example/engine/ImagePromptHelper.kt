@@ -101,7 +101,7 @@ object ImagePromptHelper {
     private val stripPrefixRegex = Regex(
         """^(?:por favor\s+|porfa\s+|please\s+|puedes\s+|podr[ií]as\s+|quiero que\s+|me puedes\s+|me podr[ií]as\s+)?""" +
             """(?:me\s+)?(?:cr[eé]ame|crea|crear|gen[eé]rame|genera|generar|hazme|haz|hacer|dib[uú]jame|dibuja|dibujar|p[ií]ntame|pinta|pintar|il[uú]strame|ilustra|dis[eé][nñ]ame|dise[nñ]a|render[ií]zame|renderiza|create|generate|make|draw|paint|illustrate|render)(?:\s+me)?\s+""" +
-            """(?:(?:una|un|otra|otro|nueva|nuevo)\s+)?""" +
+            """(?:(?:una|un|la|el|otra|otro|nueva|nuevo)\s+)?""" +
             """(?:(?:im[aá]gen|foto|fotograf[ií]a|dibujo|ilustraci[oó]n|retrato|escena|pintura|cuadro|image|photo|picture|drawing|illustration)\s+)?""" +
             """(?:(?:nueva|nuevo|diferente|otro|otra)\s+)?""" +
             """(?:(?:de|sobre|acerca de|con|of|about|showing)\s+)?""",

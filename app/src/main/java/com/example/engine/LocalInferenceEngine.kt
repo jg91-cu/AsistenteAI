@@ -75,9 +75,10 @@ class LocalInferenceEngine(private val context: Context) {
                             val prevChatBytes = _state.value.loadedChatModel?.sizeBytes ?: 0L
                             val profileBefore = runCatching { DeviceAdvisor.inspect(context) }.getOrNull()
                             val modelSizeGb = model.sizeBytes.toFloat() / (1024f * 1024f * 1024f)
-                            val reclaimableOtherBytes = if (tightMemoryMode || (profileBefore != null &&
+                            val hadLoadedImage = _state.value.loadedImageModel != null
+                            val releaseOtherModels = tightMemoryMode || hadLoadedImage || (profileBefore != null &&
                                 profileBefore.availableRamGb < (modelSizeGb * 1.8f + 0.8f))
-                            ) {
+                            val reclaimableOtherBytes = if (releaseOtherModels) {
                                 (_state.value.loadedVisionModel?.sizeBytes ?: 0L) +
                                     (_state.value.loadedImageModel?.sizeBytes ?: 0L)
                             } else 0L
@@ -95,17 +96,17 @@ class LocalInferenceEngine(private val context: Context) {
 
                             _state.value = _state.value.copy(loadedChatModel = null)
                             runCatching { LlamaBridge.shutdown() }
-                            if (reclaimableOtherBytes > 0L) {
-                                runCatching { MultimodalBridge.release() }
-                                runCatching { StableDiffusionBridge.release() }
+                            if (releaseOtherModels) {
                                 _state.value = _state.value.copy(
                                     loadedVisionModel = null,
                                     loadedImageModel = null
                                 )
+                                runCatching { MultimodalBridge.release() }
+                                runCatching { StableDiffusionBridge.release() }
                             }
                             if (prevChatBytes > 0L || reclaimableOtherBytes > 0L) {
                                 System.gc()
-                                delay(160L)
+                                delay(180L)
                             }
 
                             val profileAfter = runCatching { DeviceAdvisor.inspect(context) }.getOrNull()
@@ -153,12 +154,38 @@ class LocalInferenceEngine(private val context: Context) {
                     }
 
                     ModelCapability.IMAGE -> {
+                        if (file.length() < 10_000_000L) {
+                            error("El archivo del modelo de imagen está incompleto o dañado (${file.length()} bytes).")
+                        }
+                        val hadAnyLoaded = _state.value.loadedChatModel != null ||
+                            _state.value.loadedVisionModel != null ||
+                            _state.value.loadedImageModel != null
+                        _state.value = _state.value.copy(
+                            loadedChatModel = null,
+                            loadedVisionModel = null,
+                            loadedImageModel = null
+                        )
+                        runCatching { LlamaBridge.shutdown() }
+                        runCatching { MultimodalBridge.release() }
                         runCatching { StableDiffusionBridge.release() }
+                        if (hadAnyLoaded) {
+                            System.gc()
+                            delay(240L)
+                        }
+                        val profileAfter = runCatching { DeviceAdvisor.inspect(context) }.getOrNull()
+                        if (!DeviceAdvisor.hasSafeFreeRamForImageModel(model, profileAfter)) {
+                            val availStr = profileAfter?.let { String.format("%.1f GB", it.availableRamGb) } ?: "poca"
+                            error(
+                                "RAM libre insuficiente ($availStr) para cargar ${model.name} sin cerrar la app. " +
+                                    "Cierra otras apps o usa Stable Diffusion 1.5 (Q4) / SD-Turbo."
+                            )
+                        }
+                        val safeThreads = DeviceAdvisor.safeImageThreads(settings.threadCount, profileAfter)
                         val ok = StableDiffusionBridge.initModel(
                             modelPath = model.filePath,
-                            threads = settings.threadCount
+                            threads = safeThreads
                         )
-                        if (!ok) error("StableDiffusionBridge failed to initialize ${model.name}")
+                        if (!ok) error("StableDiffusionBridge no pudo inicializar ${model.name}.")
                         _state.value = _state.value.copy(
                             loadedImageModel = model,
                             isLoading = false,
@@ -308,28 +335,59 @@ class LocalInferenceEngine(private val context: Context) {
 
     suspend fun generateImageLocally(
         prompt: String,
-        negativePrompt: String = "blurry, distorted, low quality",
-        width: Int = 512,
-        height: Int = 512,
-        steps: Int = 4
+        negativePrompt: String = "blurry, distorted, low quality, deformed",
+        width: Int? = null,
+        height: Int? = null,
+        steps: Int? = null,
+        cfgScale: Float? = null,
+        onParamsSelected: ((ImageGenRuntimeParams) -> Unit)? = null
     ): Result<String> = withContext(Dispatchers.IO) {
-        runCatching {
-            val loaded = _state.value.loadedImageModel
-                ?: error("No local Stable Diffusion model loaded. Load SD-Turbo in Models.")
-            val rgbaBytes = StableDiffusionBridge.txt2img(
-                prompt = prompt,
-                negativePrompt = negativePrompt,
-                width = width,
-                height = height,
-                steps = steps
-            )
-            val bitmap = Bitmap.createBitmap(width, height, Bitmap.Config.ARGB_8888)
-            bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(rgbaBytes))
-            val outFile = File(generatedImagesDir, "sd_${UUID.randomUUID()}.png")
-            FileOutputStream(outFile).use { fos ->
-                bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
+        engineMutex.withLock {
+            runCatching {
+                val loaded = _state.value.loadedImageModel
+                    ?: error("No hay modelo Stable Diffusion cargado. Descárgalo o selecciónalo en Modelos.")
+                val profile = runCatching { DeviceAdvisor.inspect(context) }.getOrNull()
+                val recommended = DeviceAdvisor.recommendedImageGenParams(loaded, profile)
+                val targetWidth = width ?: recommended.width
+                val targetHeight = height ?: recommended.height
+                val targetSteps = steps ?: recommended.steps
+                val targetCfg = cfgScale ?: recommended.cfgScale
+                val effectiveParams = recommended.copy(
+                    width = targetWidth,
+                    height = targetHeight,
+                    steps = targetSteps,
+                    cfgScale = targetCfg
+                )
+                onParamsSelected?.invoke(effectiveParams)
+
+                val cleanPrompt = prompt.trim().ifBlank { "scenic landscape" }
+                val rawBytes: ByteArray? = StableDiffusionBridge.txt2img(
+                    prompt = cleanPrompt,
+                    negativePrompt = negativePrompt,
+                    width = targetWidth,
+                    height = targetHeight,
+                    steps = targetSteps,
+                    cfgScale = targetCfg,
+                    seed = -1L
+                )
+                val expectedBytes = targetWidth * targetHeight * 4
+                if (rawBytes == null || rawBytes.size < expectedBytes) {
+                    val got = rawBytes?.size ?: 0
+                    error("Stable Diffusion devolvió una imagen vacía o incompleta ($got/$expectedBytes bytes). Prueba SD 1.5 (Q4) o SD-Turbo.")
+                }
+
+                val bitmap = Bitmap.createBitmap(targetWidth, targetHeight, Bitmap.Config.ARGB_8888)
+                try {
+                    bitmap.copyPixelsFromBuffer(ByteBuffer.wrap(rawBytes, 0, expectedBytes))
+                    val outFile = File(generatedImagesDir, "sd_${UUID.randomUUID()}.png")
+                    FileOutputStream(outFile).use { fos ->
+                        bitmap.compress(Bitmap.CompressFormat.PNG, 100, fos)
+                    }
+                    outFile.absolutePath
+                } finally {
+                    bitmap.recycle()
+                }
             }
-            outFile.absolutePath
         }
     }
 

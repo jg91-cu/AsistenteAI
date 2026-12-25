@@ -160,6 +160,88 @@ object DeviceAdvisor {
         return safeCtx to safeBatch
     }
 
+    /**
+     * Checks whether enough live free RAM exists AFTER unloading chat/vision models
+     * to initialize a Stable Diffusion GGUF model on Android CPU without triggering LMK kill.
+     */
+    fun hasSafeFreeRamForImageModel(
+        model: LocalModelEntity,
+        profile: DeviceHardwareProfile?
+    ): Boolean {
+        if (profile == null) return true
+        val modelSizeGb = if (model.sizeBytes > 0L) {
+            model.sizeBytes.toFloat() / (1024f * 1024f * 1024f)
+        } else {
+            (model.parameterBillions * 1.5f).coerceAtLeast(1.0f)
+        }
+        // After unloading LLM/VLM, keep at least ~400 MB OS headroom above model weights + compute buffers
+        val requiredFreeGb = modelSizeGb * 1.15f + 0.40f
+        return profile.availableRamGb >= requiredFreeGb
+    }
+
+    /**
+     * Caps CPU threads on mobile big.LITTLE SoCs to avoid OpenMP contention and UI/OS stalls.
+     */
+    fun safeImageThreads(desiredThreads: Int, profile: DeviceHardwareProfile?): Int {
+        val coreCap = ((profile?.cpuCores ?: 4) / 2).coerceIn(2, 4)
+        return desiredThreads.coerceIn(2, coreCap)
+    }
+
+    /**
+     * Selects safe resolution (multiple of 64), step count, and CFG scale for CPU-only
+     * stable-diffusion.cpp on Android so SD 1.5 Q8/Q4 does not hang or OOM during UNet/VAE decode.
+     */
+    fun recommendedImageGenParams(
+        model: LocalModelEntity,
+        profile: DeviceHardwareProfile?,
+        desiredThreads: Int = 4
+    ): ImageGenRuntimeParams {
+        val nameLower = model.name.lowercase()
+        val idLower = model.id.lowercase()
+        val isTurbo = "turbo" in nameLower || "turbo" in idLower ||
+            "lightning" in nameLower || "lcm" in nameLower
+        val isHeavyQ8OrLarge = "Q8" in model.quantization.uppercase() ||
+            model.sizeBytes >= 1_700_000_000L ||
+            model.parameterBillions >= 2.0f
+        val availGb = profile?.availableRamGb ?: 4.0f
+        val threads = safeImageThreads(desiredThreads, profile)
+
+        return if (isTurbo) {
+            val size = when {
+                availGb >= 4.5f -> 512
+                availGb >= 2.8f -> 384
+                else -> 256
+            }
+            val steps = if (availGb < 2.8f) 2 else 4
+            ImageGenRuntimeParams(
+                width = size,
+                height = size,
+                steps = steps,
+                cfgScale = 1.0f,
+                threads = threads
+            )
+        } else {
+            val size = when {
+                availGb >= 5.5f && !isHeavyQ8OrLarge -> 512
+                availGb >= 3.5f -> 384
+                else -> 256
+            }
+            val steps = when {
+                availGb >= 5.0f -> 8
+                availGb >= 3.2f -> 6
+                else -> 4
+            }
+            val cfg = if (availGb < 3.2f) 4.5f else 5.5f
+            ImageGenRuntimeParams(
+                width = size,
+                height = size,
+                steps = steps,
+                cfgScale = cfg,
+                threads = threads
+            )
+        }
+    }
+
     private data class Quad(
         val quant: String,
         val maxParams: Float,
@@ -167,3 +249,11 @@ object DeviceAdvisor {
         val tier: String
     )
 }
+
+data class ImageGenRuntimeParams(
+    val width: Int,
+    val height: Int,
+    val steps: Int,
+    val cfgScale: Float,
+    val threads: Int
+)
