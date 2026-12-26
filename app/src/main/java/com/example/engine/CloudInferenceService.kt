@@ -56,8 +56,40 @@ class CloudInferenceService(
         }
 
         val firstResponse = okHttpClient.newCall(initialRequest).execute()
-        if (firstResponse.isSuccessful ||
-            useProxyInitially ||
+        // Passively keep UTC clock offset synced from any Worker/Cloudflare response header.
+        CloudProxyHelper.calibrateClockFromResponse(
+            dateHeader = firstResponse.header("Date"),
+            serverTimeHeader = firstResponse.header("X-Proxy-Server-Time")
+        )
+
+        if (firstResponse.isSuccessful) {
+            return ProxyCallResult(firstResponse)
+        }
+
+        // Auto-recover from HTTP 401 expired timestamp (e.g. device clock off by 1h in Cuba).
+        if (useProxyInitially && firstResponse.code == 401) {
+            val errBody = firstResponse.body?.string().orEmpty()
+            if (CloudProxyHelper.isExpiredTimestampError(firstResponse.code, errBody)) {
+                val calibrated = CloudProxyHelper.calibrateClockFromResponse(
+                    dateHeader = firstResponse.header("Date"),
+                    serverTimeHeader = firstResponse.header("X-Proxy-Server-Time"),
+                    responseBody = errBody
+                )
+                if (calibrated) {
+                    firstResponse.close()
+                    val reSigned = CloudProxyHelper.rewriteRequest(originalRequest, proxyEnabled = true)
+                    val retryResp = okHttpClient.newCall(reSigned).execute()
+                    CloudProxyHelper.calibrateClockFromResponse(
+                        dateHeader = retryResp.header("Date"),
+                        serverTimeHeader = retryResp.header("X-Proxy-Server-Time")
+                    )
+                    return ProxyCallResult(retryResp)
+                }
+            }
+            return ProxyCallResult(firstResponse, prefetchedErrorBody = errBody)
+        }
+
+        if (useProxyInitially ||
             !CloudProxyHelper.isConfigured() ||
             !CloudProxyHelper.isAllowedHost(targetUrl) ||
             (firstResponse.code != 403 && firstResponse.code != 451)
@@ -74,7 +106,27 @@ class CloudInferenceService(
         firstResponse.close()
         CloudProxyHelper.markHostGeoBlocked(originalRequest.url.host)
         val proxiedRequest = CloudProxyHelper.rewriteRequest(originalRequest, proxyEnabled = true)
-        return ProxyCallResult(okHttpClient.newCall(proxiedRequest).execute())
+        val proxiedResp = okHttpClient.newCall(proxiedRequest).execute()
+        CloudProxyHelper.calibrateClockFromResponse(
+            dateHeader = proxiedResp.header("Date"),
+            serverTimeHeader = proxiedResp.header("X-Proxy-Server-Time")
+        )
+        if (proxiedResp.code == 401) {
+            val proxyErrBody = proxiedResp.body?.string().orEmpty()
+            if (CloudProxyHelper.isExpiredTimestampError(401, proxyErrBody) &&
+                CloudProxyHelper.calibrateClockFromResponse(
+                    dateHeader = proxiedResp.header("Date"),
+                    serverTimeHeader = proxiedResp.header("X-Proxy-Server-Time"),
+                    responseBody = proxyErrBody
+                )
+            ) {
+                proxiedResp.close()
+                val reSigned = CloudProxyHelper.rewriteRequest(originalRequest, proxyEnabled = true)
+                return ProxyCallResult(okHttpClient.newCall(reSigned).execute())
+            }
+            return ProxyCallResult(proxiedResp, prefetchedErrorBody = proxyErrBody)
+        }
+        return ProxyCallResult(proxiedResp)
     }
 
     suspend fun testConnection(provider: CloudProviderEntity): Result<String> =

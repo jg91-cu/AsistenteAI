@@ -73,6 +73,9 @@ interface ModelDao {
     )
     suspend fun deleteObsoleteSttModels(ids: List<String>)
 
+    @Query("DELETE FROM local_models WHERE capability IN ('IMAGE', 'VISION')")
+    suspend fun deleteLocalVisionAndImageModels()
+
     @Query(
         "UPDATE local_models SET name = :name, family = :family, capability = :capability, " +
             "secondaryCapabilities = :secondaryCapabilities, " +

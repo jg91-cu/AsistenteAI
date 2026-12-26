@@ -41,7 +41,7 @@ export default {
 
     // Comprobación rápida de estado (sin exponer secretos ni configuración)
     if (request.method === "GET" && reqUrl.pathname === "/health") {
-      return jsonResponse({ ok: true, service: "asistenteai-proxy" }, 200);
+      return jsonResponse({ ok: true, service: "asistenteai-proxy", serverTimeSec: Math.floor(Date.now() / 1000) }, 200);
     }
 
     if (!ALLOWED_METHODS.has(request.method)) {
@@ -64,7 +64,10 @@ export default {
     const timestampSec = Number(timestampRaw);
     const nowSec = Math.floor(Date.now() / 1000);
     if (!Number.isInteger(timestampSec) || Math.abs(nowSec - timestampSec) > MAX_CLOCK_SKEW_SECONDS) {
-      return jsonResponse({ error: "Marca de tiempo inválida o expirada. Verifica la hora del teléfono." }, 401);
+      return jsonResponse({
+        error: "Marca de tiempo inválida o expirada. Verifica la hora del teléfono.",
+        serverTimeSec: nowSec,
+      }, 401);
     }
 
     const targetUrl = parseAllowedTargetUrl(targetRaw, env.EXTRA_ALLOWED_HOSTS);
@@ -174,6 +177,7 @@ function jsonResponse(data, status) {
     headers: {
       "content-type": "application/json; charset=utf-8",
       "cache-control": "no-store",
+      "x-proxy-server-time": String(Math.floor(Date.now() / 1000)),
     },
   });
 }

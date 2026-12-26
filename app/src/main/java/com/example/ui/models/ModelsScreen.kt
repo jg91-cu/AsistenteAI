@@ -708,7 +708,11 @@ private fun CapabilityFilterRow(
             label = { Text(strings.capAll) },
             modifier = Modifier.testTag("cap_chip_all")
         )
-        ModelCapability.entries.filter { it != ModelCapability.AUDIO }.forEach { cap ->
+        ModelCapability.entries.filter {
+            it != ModelCapability.AUDIO &&
+                it != ModelCapability.VISION &&
+                it != ModelCapability.IMAGE
+        }.forEach { cap ->
             val label = when (cap) {
                 ModelCapability.CHAT -> strings.capChat
                 ModelCapability.VISION -> strings.capVision

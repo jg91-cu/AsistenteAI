@@ -32,7 +32,10 @@ import com.example.data.prefs.AppSettings
 import com.example.data.prefs.SettingsStore
 import com.example.data.prefs.SpeechRecognitionMode
 import com.example.engine.BancaRemotaPluginExecutor
+import com.example.engine.CloudConnectivityMonitor
 import com.example.engine.CloudInferenceService
+import com.example.engine.CloudProbeLogic
+import com.example.engine.CloudProviderHealthTracker
 import com.example.engine.ConversationMemoryHelper
 import com.example.engine.CustomInstructionsHelper
 import com.example.engine.DevicePluginExecutor
@@ -81,6 +84,8 @@ data class AgentRuntimeState(
     val lastTranscript: String = "",
     val isBackgroundRunning: Boolean = false,
     val isOfflineVoice: Boolean = true,
+    val isCloudConnected: Boolean = false,
+    val cloudStatusLabel: String = "Offline",
     val activeTtsEngineLabel: String = "",
     val activeTtsEnginePackage: String = "",
     val needsOfflineSttInstallPrompt: Boolean = false,
@@ -96,6 +101,8 @@ class AgentManager(
     private val settingsStore: SettingsStore,
     private val localInferenceEngine: LocalInferenceEngine,
     private val cloudInferenceService: CloudInferenceService,
+    private val cloudConnectivityMonitor: CloudConnectivityMonitor,
+    private val cloudProviderHealthTracker: CloudProviderHealthTracker,
     private val sherpaOnnxSpeechEngine: SherpaOnnxSpeechEngine,
     private val devicePluginExecutor: DevicePluginExecutor,
     private val googleWorkspacePluginExecutor: GoogleWorkspacePluginExecutor,
@@ -158,6 +165,16 @@ class AgentManager(
                     stopAll()
                 } else if (prevBackground && !settings.agentBackgroundEnabled) {
                     stopListening()
+                }
+            }
+        }
+        scope.launch {
+            cloudConnectivityMonitor.status.collect { cloudStatus ->
+                _state.update { current ->
+                    current.copy(
+                        isCloudConnected = cloudStatus.isReachable == true,
+                        cloudStatusLabel = cloudStatus.sourceLabel
+                    )
                 }
             }
         }
@@ -1321,45 +1338,23 @@ class AgentManager(
 
                         val appStrings = stringsForLanguage(settings.languageCode)
                         val loadedChatModelId = localInferenceEngine.state.value.loadedChatModel?.id
-                        val decision = if (isPluginServiceReq) {
-                            val intent = HybridModelRouter.classifyIntent(
-                                prompt = prompt,
-                                hasImage = false,
-                                hasDocument = false,
-                                wantsImageGen = false
-                            )
-                            val localOnly = HybridModelRouter.pickBestLocalModel(
-                                intent = intent,
-                                readyModels = downloadedLocal,
-                                loadedChatModelId = loadedChatModelId,
-                                isPluginRequest = true
-                            )
-                            if (localOnly != null) {
-                                HybridRouteDecision.UseLocal(
-                                    model = localOnly,
-                                    intent = intent,
-                                    reason = "Local model for plugin request",
-                                    hasConfiguredCloudButUnreachable = providers.isNotEmpty()
-                                )
-                            } else {
-                                HybridRouteDecision.Unavailable(
-                                    reason = appStrings.pluginHybridNeedsLocalModelMsg,
-                                    cloudConnectionFailed = false,
-                                    needsAnyModels = downloadedLocal.isEmpty() && providers.isEmpty()
-                                )
-                            }
+                        val cloudReachable = if (providers.isNotEmpty()) {
+                            cloudConnectivityMonitor.probe(providers, force = false)
                         } else {
-                            HybridModelRouter.route(
-                                context = context,
-                                prompt = prompt,
-                                hasImage = false,
-                                hasDocument = false,
-                                wantsImageGen = false,
-                                downloadedLocalModels = downloadedLocal,
-                                cloudProviders = providers,
-                                loadedChatModelId = loadedChatModelId
-                            )
+                            HybridModelRouter.isNetworkConnected(context)
                         }
+                        val decision = HybridModelRouter.route(
+                            context = context,
+                            prompt = prompt,
+                            hasImage = false,
+                            hasDocument = false,
+                            wantsImageGen = false,
+                            downloadedLocalModels = downloadedLocal,
+                            cloudProviders = providers,
+                            loadedChatModelId = loadedChatModelId,
+                            cloudReachable = cloudReachable,
+                            pausedProviderIds = cloudProviderHealthTracker.getPausedProviderIds()
+                        )
 
                         var executedOnLocalModel = false
                         responseText = when (decision) {
@@ -1391,12 +1386,28 @@ class AgentManager(
                                             modelLabel = candidateLabel
                                             cloudAnswer = candidateResult
                                             cloudSucceeded = true
+                                            cloudProviderHealthTracker.recordSuccess(chosen.id)
+                                            cloudConnectivityMonitor.markReachable(chosen.displayName)
                                             break
                                         }
                                     } catch (ce: kotlinx.coroutines.CancellationException) {
                                         throw ce
-                                    } catch (_: Exception) {
-                                        // Silently try next cloud candidate or transparent local fallback
+                                    } catch (ex: Exception) {
+                                        val msg = ex.message.orEmpty()
+                                        val statusCode = CloudProviderHealthTracker.extractHttpStatus(msg)
+                                        cloudProviderHealthTracker.recordFailure(
+                                            providerId = chosen.id,
+                                            errorMessage = msg,
+                                            httpStatus = statusCode
+                                        )
+                                        val shouldReprobe = CloudProbeLogic.isConnectivityThrowable(ex) ||
+                                            CloudProbeLogic.shouldReprobeAfterCloudError(msg, statusCode)
+                                        if (shouldReprobe) {
+                                            val stillOnline = cloudConnectivityMonitor.probe(providers, force = true)
+                                            if (!stillOnline) {
+                                                break
+                                            }
+                                        }
                                     }
                                 }
 
@@ -1463,7 +1474,7 @@ class AgentManager(
                                     throw ce
                                 } catch (localErr: Exception) {
                                     executedOnLocalModel = false
-                                    val noCloudConnection = !HybridModelRouter.hasValidatedInternet(context) ||
+                                    val noCloudConnection = !cloudReachable ||
                                         decision.hasConfiguredCloudButUnreachable ||
                                         providers.isEmpty()
                                     if (noCloudConnection) {

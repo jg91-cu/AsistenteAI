@@ -1,6 +1,7 @@
 package com.example
 
-import com.example.data.local.CatalogDefaults
+import com.example.data.local.LocalModelEntity
+import com.example.data.local.ModelCapability
 import com.example.engine.DeviceAdvisor
 import com.example.engine.DeviceHardwareProfile
 import com.example.engine.ImagePromptHelper
@@ -27,17 +28,46 @@ class ImageGenSafetyTest {
             memoryTierLabel = "Tier"
         )
 
+    private val sdQ8 = LocalModelEntity(
+        id = "sd_v15_q8",
+        name = "Stable Diffusion 1.5 (Q8)",
+        family = "Image",
+        capability = ModelCapability.IMAGE.name,
+        runtimeEngine = "stable-diffusion.cpp",
+        sizeBytes = 1_760_000_000L,
+        quantization = "Q8_0",
+        parameterBillions = 1.0f,
+        contextLimit = 512,
+        downloadUrl = "",
+        description = "Test fixture",
+        recommendedMinRamGb = 6,
+        isRecommended = false
+    )
+
+    private val sdTurbo = LocalModelEntity(
+        id = "sd_turbo_q4",
+        name = "SD-Turbo (Local Image Gen)",
+        family = "Image",
+        capability = ModelCapability.IMAGE.name,
+        runtimeEngine = "stable-diffusion.cpp",
+        sizeBytes = 1_850_000_000L,
+        quantization = "Q4_0",
+        parameterBillions = 1.0f,
+        contextLimit = 512,
+        downloadUrl = "",
+        description = "Test fixture",
+        recommendedMinRamGb = 4,
+        isRecommended = true
+    )
+
     @Test
     fun hasSafeFreeRamForImageModel_blocksGuaranteedOomAndAllowsHealthyRam() {
-        val sdQ8 = CatalogDefaults.localModels.first { it.id == "sd_v15_q8" }
         assertFalse(DeviceAdvisor.hasSafeFreeRamForImageModel(sdQ8, profile(availRamGb = 1.8f)))
         assertTrue(DeviceAdvisor.hasSafeFreeRamForImageModel(sdQ8, profile(availRamGb = 3.2f)))
     }
 
     @Test
     fun recommendedImageGenParams_adaptsResolutionStepsCfgAndThreadsForCpuSafety() {
-        val sdQ8 = CatalogDefaults.localModels.first { it.id == "sd_v15_q8" }
-        val sdTurbo = CatalogDefaults.localModels.first { it.id == "sd_turbo_q4" }
 
         // SD 1.5 Q8 with moderate free RAM (4.0 GB after unloading chat/vision) -> 384x384, 6 steps, capped 4 threads
         val q8Mid = DeviceAdvisor.recommendedImageGenParams(sdQ8, profile(availRamGb = 4.0f, cores = 8), desiredThreads = 8)

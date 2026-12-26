@@ -100,6 +100,7 @@ import androidx.compose.material.icons.rounded.Wifi
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -319,9 +320,6 @@ fun ChatScreen(
     ) {
         modelSupportsDocument(uiState)
     }
-    val supportsLocalImageGen = uiState.engineState.loadedImageModel != null ||
-        uiState.downloadedLocalModels.any { it.capability == ModelCapability.IMAGE.name }
-
     val listState = rememberLazyListState()
     LaunchedEffect(uiState.messages.size, uiState.messages.lastOrNull()?.content?.length) {
         if (uiState.messages.isNotEmpty()) {
@@ -565,6 +563,10 @@ fun ChatScreen(
                         agentBackgroundEnabled = uiState.agentBackgroundEnabled,
                         isFirstEntryEmptyChat = isFirstEntryEmptyChat,
                         hasConfiguredModels = uiState.hasConfiguredModels,
+                        isCloudOnline = uiState.isOnline,
+                        isCheckingCloud = uiState.isCheckingCloud,
+                        cloudStatusLabel = uiState.cloudStatusLabel,
+                        onRefreshCloud = viewModel::refreshCloudConnection,
                         onNavigateToModels = onNavigateToModels,
                         onToggleBackgroundWake = { wantEnable ->
                             if (!wantEnable) {
@@ -794,27 +796,6 @@ fun ChatScreen(
                                     }
                                     .testTag("attach_sheet_document")
                             )
-                            if (supportsLocalImageGen) {
-                                ListItem(
-                                    headlineContent = { Text(strings.attachImageGen) },
-                                    supportingContent = { Text(strings.attachImageGenSubtitle) },
-                                    leadingContent = {
-                                        Icon(
-                                            Icons.Rounded.Palette,
-                                            contentDescription = strings.attachImageGen,
-                                            tint = MaterialTheme.colorScheme.primary
-                                        )
-                                    },
-                                    colors = ListItemDefaults.colors(containerColor = Color.Transparent),
-                                    modifier = Modifier
-                                        .clip(RoundedCornerShape(14.dp))
-                                        .clickable {
-                                            showAttachmentSheet = false
-                                            viewModel.toggleImageGenerationMode()
-                                        }
-                                        .testTag("attach_sheet_sd")
-                                )
-                            }
                         }
                     }
                 }
@@ -1843,12 +1824,9 @@ private fun ChatComposerBar(
 }
 
 private fun modelSupportsVision(uiState: ChatUiState): Boolean {
-    val hasCloudVision = uiState.isOnline && uiState.enabledCloudProviders.any {
+    return uiState.isOnline && uiState.enabledCloudProviders.any {
         it.isEnabled && it.hasConfiguredParameters() && cloudProviderSupportsVision(it)
     }
-    val hasLocalVision = uiState.engineState.loadedVisionModel != null ||
-        uiState.downloadedLocalModels.any { it.supportsCapability(ModelCapability.VISION) }
-    return hasCloudVision || hasLocalVision
 }
 
 private fun modelSupportsDocument(uiState: ChatUiState): Boolean {
@@ -2189,6 +2167,10 @@ private fun AgentVoiceOrbPanel(
     agentBackgroundEnabled: Boolean,
     isFirstEntryEmptyChat: Boolean,
     hasConfiguredModels: Boolean,
+    isCloudOnline: Boolean,
+    isCheckingCloud: Boolean,
+    cloudStatusLabel: String,
+    onRefreshCloud: () -> Unit,
     onNavigateToModels: () -> Unit,
     onToggleBackgroundWake: (Boolean) -> Unit,
     onTapOrb: () -> Unit
@@ -2323,18 +2305,34 @@ private fun AgentVoiceOrbPanel(
                             fontWeight = FontWeight.SemiBold,
                             color = primaryColor
                         )
-                        if (agentState.isOfflineVoice) {
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = MaterialTheme.colorScheme.secondaryContainer
-                            ) {
-                                Text(
-                                    text = "Offline",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
-                            }
+                        val badgeText = when {
+                            isCheckingCloud -> "..."
+                            isCloudOnline -> cloudStatusLabel.ifBlank { strings.onlineStatus }
+                            else -> strings.offlineStatus
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (isCloudOnline) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.secondaryContainer
+                            },
+                            modifier = Modifier
+                                .clip(RoundedCornerShape(8.dp))
+                                .minimumInteractiveComponentSize()
+                                .clickable(onClick = onRefreshCloud)
+                                .testTag("assistant_cloud_status_pill")
+                        ) {
+                            Text(
+                                text = badgeText,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (isCloudOnline) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                },
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                            )
                         }
                     }
 
@@ -2459,7 +2457,7 @@ private fun AgentVoiceOrbPanel(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
-                        val isOffline = agentState.isOfflineVoice
+                        val isOffline = !isCloudOnline
                         Surface(
                             shape = CircleShape,
                             color = if (isOffline) {
@@ -2468,7 +2466,10 @@ private fun AgentVoiceOrbPanel(
                                 MaterialTheme.colorScheme.primaryContainer
                             },
                             modifier = Modifier
+                                .minimumInteractiveComponentSize()
                                 .size(22.dp)
+                                .clip(CircleShape)
+                                .clickable(onClick = onRefreshCloud)
                                 .testTag("assistant_compact_connection_icon")
                         ) {
                             Box(contentAlignment = Alignment.Center) {

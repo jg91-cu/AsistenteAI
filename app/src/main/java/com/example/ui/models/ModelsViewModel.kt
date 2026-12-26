@@ -1036,6 +1036,7 @@ class ModelsViewModel(
                 lastTestedOk = if (configured) provider.lastTestedOk else null
             )
             cloudDao.upsertProvider(sanitized)
+            container.cloudProviderHealthTracker.clearProvider(sanitized.id)
             _localUi.update {
                 it.copy(
                     snackbarMessage = if (configured) {
@@ -1110,6 +1111,7 @@ class ModelsViewModel(
                         provider.id,
                         CloudKeyRotationHelper.PRIMARY_KEY_ID
                     )
+                    container.cloudProviderHealthTracker.recordSuccess(provider.id)
                     cloudDao.upsertProvider(
                         provider.copy(
                             selectedModel = resolvedModel,

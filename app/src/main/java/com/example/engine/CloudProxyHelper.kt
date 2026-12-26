@@ -3,7 +3,11 @@ package com.example.engine
 import com.example.BuildConfig
 import okhttp3.Request
 import java.net.URI
+import java.text.SimpleDateFormat
+import java.util.Locale
+import java.util.TimeZone
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
 
@@ -44,6 +48,15 @@ object CloudProxyHelper {
     )
 
     private val detectedGeoBlockedHosts: MutableSet<String> = ConcurrentHashMap.newKeySet()
+    private val serverClockOffsetMs = AtomicLong(0L)
+    private val serverTimeJsonRegex = Regex(""""serverTimeSec"\s*:\s*(\d{9,12})""")
+    private val expiredTimestampIndicators: List<String> = listOf(
+        "marca de tiempo",
+        "timestamp",
+        "expirada",
+        "expired",
+        "clock skew"
+    )
 
     private val geoBlockIndicators: List<String> = listOf(
         "unsupported_country",
@@ -131,6 +144,79 @@ object CloudProxyHelper {
         return host.trim().lowercase() in detectedGeoBlockedHosts
     }
 
+    fun getClockOffsetSeconds(): Long = serverClockOffsetMs.get() / 1000L
+
+    fun clearClockOffsetForTesting() {
+        serverClockOffsetMs.set(0L)
+    }
+
+    fun adjustedEpochSec(localNowMs: Long = System.currentTimeMillis()): Long {
+        return (localNowMs + serverClockOffsetMs.get()) / 1000L
+    }
+
+    fun calibrateClockFromServerEpochSec(
+        serverTimeSec: Long,
+        localNowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        // Sanity check: ignore clearly bogus timestamps (outside 2020..2100)
+        if (serverTimeSec !in 1_577_836_800L..4_102_444_800L) return false
+        val newOffsetMs = (serverTimeSec * 1000L) - localNowMs
+        serverClockOffsetMs.set(newOffsetMs)
+        return true
+    }
+
+    fun calibrateClockFromDateHeader(
+        dateHeader: String?,
+        localNowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val raw = dateHeader?.trim().orEmpty()
+        if (raw.isEmpty()) return false
+        val parsedMs = parseHttpDateMs(raw) ?: return false
+        return calibrateClockFromServerEpochSec(parsedMs / 1000L, localNowMs)
+    }
+
+    fun calibrateClockFromResponse(
+        dateHeader: String?,
+        serverTimeHeader: String? = null,
+        responseBody: String? = null,
+        localNowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        val fromHeaderSec = serverTimeHeader?.trim()?.toLongOrNull()
+        if (fromHeaderSec != null && calibrateClockFromServerEpochSec(fromHeaderSec, localNowMs)) {
+            return true
+        }
+        if (!responseBody.isNullOrBlank()) {
+            val fromBodySec = serverTimeJsonRegex.find(responseBody)?.groupValues?.getOrNull(1)?.toLongOrNull()
+            if (fromBodySec != null && calibrateClockFromServerEpochSec(fromBodySec, localNowMs)) {
+                return true
+            }
+        }
+        return calibrateClockFromDateHeader(dateHeader, localNowMs)
+    }
+
+    fun isExpiredTimestampError(statusCode: Int, errorBody: String): Boolean {
+        if (statusCode != 401) return false
+        val lower = errorBody.lowercase()
+        return expiredTimestampIndicators.any { it in lower }
+    }
+
+    private fun parseHttpDateMs(headerValue: String): Long? {
+        val patterns = listOf(
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy"
+        )
+        for (pattern in patterns) {
+            val sdf = SimpleDateFormat(pattern, Locale.US).apply {
+                isLenient = false
+                timeZone = TimeZone.getTimeZone("GMT")
+            }
+            val parsed = runCatching { sdf.parse(headerValue)?.time }.getOrNull()
+            if (parsed != null) return parsed
+        }
+        return null
+    }
+
     fun computeSignature(
         secret: String,
         timestampSec: Long,
@@ -155,7 +241,7 @@ object CloudProxyHelper {
         proxyEnabled: Boolean,
         workerUrl: String = BuildConfig.PROXY_WORKER_URL,
         appSecret: String = BuildConfig.PROXY_APP_SECRET,
-        nowEpochSec: Long = System.currentTimeMillis() / 1000L
+        nowEpochSec: Long = adjustedEpochSec()
     ): Request {
         val targetUrl = request.url.toString()
         if (!shouldUseProxy(targetUrl, proxyEnabled, workerUrl, appSecret)) {

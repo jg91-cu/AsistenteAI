@@ -13,7 +13,9 @@ import com.example.data.prefs.SettingsStore
 import com.example.engine.AppUpdateChecker
 import com.example.engine.BancaRemotaPluginExecutor
 import com.example.engine.CloudApiKeyPoolStore
+import com.example.engine.CloudConnectivityMonitor
 import com.example.engine.CloudInferenceService
+import com.example.engine.CloudProviderHealthTracker
 import com.example.engine.DevicePluginExecutor
 import com.example.engine.DocumentParser
 import com.example.engine.EtecsaPluginExecutor
@@ -68,6 +70,14 @@ class AppContainer(private val app: Application) {
         CloudApiKeyPoolStore(app)
     }
 
+    val cloudConnectivityMonitor: CloudConnectivityMonitor by lazy {
+        CloudConnectivityMonitor(app, okHttpClient)
+    }
+
+    val cloudProviderHealthTracker: CloudProviderHealthTracker by lazy {
+        CloudProviderHealthTracker()
+    }
+
     val cloudInferenceService: CloudInferenceService by lazy {
         CloudInferenceService(app, okHttpClient, cloudApiKeyPoolStore, settingsStore)
     }
@@ -111,6 +121,8 @@ class AppContainer(private val app: Application) {
             settingsStore = settingsStore,
             localInferenceEngine = localInferenceEngine,
             cloudInferenceService = cloudInferenceService,
+            cloudConnectivityMonitor = cloudConnectivityMonitor,
+            cloudProviderHealthTracker = cloudProviderHealthTracker,
             sherpaOnnxSpeechEngine = sherpaOnnxSpeechEngine,
             devicePluginExecutor = devicePluginExecutor,
             googleWorkspacePluginExecutor = googleWorkspacePluginExecutor,
@@ -143,6 +155,12 @@ class AsistenteAiApplication : Application() {
                 if (startedActivities > 0) {
                     container.isAppInForeground.value = true
                     container.agentManager.hideBackgroundOverlayOnly()
+                    container.applicationScope.launch(Dispatchers.IO) {
+                        val providers = runCatching {
+                            container.database.cloudProviderDao().getEnabledProvidersOnce()
+                        }.getOrDefault(emptyList())
+                        container.cloudConnectivityMonitor.probe(providers, force = false)
+                    }
                 }
             }
 
@@ -162,6 +180,12 @@ class AsistenteAiApplication : Application() {
         container.agentManager.start()
         container.applicationScope.launch {
             AsistenteAiDatabase.seedCatalogAndPresets(container.database)
+            container.applicationScope.launch(Dispatchers.IO) {
+                val providers = runCatching {
+                    container.database.cloudProviderDao().getEnabledProvidersOnce()
+                }.getOrDefault(emptyList())
+                container.cloudConnectivityMonitor.probe(providers, force = true)
+            }
             container.settingsStore.migrateAsistenteDefaultsIfNeeded()
             val currentSettings = container.settingsStore.settings.first()
             if (!currentSettings.hasInitializedLocale) {

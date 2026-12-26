@@ -50,21 +50,14 @@ object HybridModelRouter {
             ?: return false
         val network = cm.activeNetwork ?: return false
         val caps = cm.getNetworkCapabilities(network) ?: return false
-        val hasTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+        return caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
             caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) ||
-            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
-        val hasInternet = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
-        return hasTransport && (hasInternet || caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI))
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) ||
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
     }
 
     fun hasValidatedInternet(context: Context): Boolean {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-            ?: return false
-        val network = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(network) ?: return false
-        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
-            caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
+        return isNetworkConnected(context)
     }
 
     fun classifyIntent(
@@ -109,7 +102,9 @@ object HybridModelRouter {
         wantsImageGen: Boolean,
         downloadedLocalModels: List<LocalModelEntity>,
         cloudProviders: List<CloudProviderEntity>,
-        loadedChatModelId: String? = null
+        loadedChatModelId: String? = null,
+        cloudReachable: Boolean? = null,
+        pausedProviderIds: Set<String> = emptySet()
     ): HybridRouteDecision {
         val intent = classifyIntent(prompt, hasImage, hasDocument, wantsImageGen)
         val readyLocalModels = downloadedLocalModels.filter {
@@ -117,9 +112,9 @@ object HybridModelRouter {
                 it.filePath.isNotBlank() &&
                 it.capability != ModelCapability.AUDIO.name &&
                 it.capability != ModelCapability.VOICE.name &&
-                File(it.filePath).exists() &&
-                (it.capability != ModelCapability.VISION.name ||
-                    (it.mmprojPath.isNotBlank() && File(it.mmprojPath).exists()))
+                it.capability != ModelCapability.IMAGE.name &&
+                it.capability != ModelCapability.VISION.name &&
+                File(it.filePath).exists()
         }
         val bestLocal = pickBestLocalModel(
             intent = intent,
@@ -130,27 +125,17 @@ object HybridModelRouter {
         val enabledCloudProviders = cloudProviders.filter {
             it.isEnabled && it.hasConfiguredParameters()
         }
-        val hasInternet = hasValidatedInternet(context)
         val hasLanOrWifi = isNetworkConnected(context)
+        val hasInternet = cloudReachable ?: hasLanOrWifi
 
-        // Image generation always targets a local Stable Diffusion model
+        // Local image generation models have been removed from the catalog.
         if (intent == PromptIntent.IMAGE_GENERATION) {
-            return if (bestLocal != null && bestLocal.capability == ModelCapability.IMAGE.name) {
-                HybridRouteDecision.UseLocal(
-                    model = bestLocal,
-                    intent = intent,
-                    reason = "Local Stable Diffusion selected",
-                    hasConfiguredCloudButUnreachable = enabledCloudProviders.isNotEmpty() && !hasInternet
-                )
-            } else {
-                val hasNoModelsAtAll = readyLocalModels.isEmpty() && enabledCloudProviders.isEmpty()
-                HybridRouteDecision.Unavailable(
-                    reason = "No local image generation model downloaded. Download one in Models -> Catalog -> Image.",
-                    cloudConnectionFailed = false,
-                    needsAnyModels = hasNoModelsAtAll,
-                    missingImageModel = true
-                )
-            }
+            return HybridRouteDecision.Unavailable(
+                reason = "Los modelos locales de generación de imágenes fueron eliminados.",
+                cloudConnectionFailed = false,
+                needsAnyModels = readyLocalModels.isEmpty() && enabledCloudProviders.isEmpty(),
+                missingImageModel = true
+            )
         }
 
         val reachableCloudProviders = enabledCloudProviders.filter { provider ->
@@ -158,18 +143,14 @@ object HybridModelRouter {
                 .getOrDefault(CloudProviderType.CUSTOM)
             when (type) {
                 CloudProviderType.OLLAMA, CloudProviderType.LM_STUDIO, CloudProviderType.CUSTOM -> {
-                    val isLan = provider.baseUrl.contains("192.168.") ||
-                        provider.baseUrl.contains("10.") ||
-                        provider.baseUrl.contains("127.0.0.1") ||
-                        provider.baseUrl.contains("localhost")
-                    if (isLan) hasLanOrWifi else hasInternet
+                    if (CloudProbeLogic.isLanProvider(provider)) hasLanOrWifi else hasInternet
                 }
                 else -> hasInternet
             }
         }
 
         if (reachableCloudProviders.isNotEmpty()) {
-            val cloudCandidates = rankCloudModels(intent, reachableCloudProviders)
+            val cloudCandidates = rankCloudModels(intent, reachableCloudProviders, pausedProviderIds)
             if (cloudCandidates.isNotEmpty()) {
                 return HybridRouteDecision.UseCloud(
                     candidates = cloudCandidates,
@@ -214,15 +195,14 @@ object HybridModelRouter {
         isPluginRequest: Boolean = false
     ): LocalModelEntity? {
         val generativeModels = readyModels.filter {
-            it.capability != ModelCapability.AUDIO.name && it.capability != ModelCapability.VOICE.name
+            it.capability != ModelCapability.AUDIO.name &&
+                it.capability != ModelCapability.VOICE.name &&
+                it.capability != ModelCapability.IMAGE.name &&
+                it.capability != ModelCapability.VISION.name
         }
         val compatibleModels = when (intent) {
-            PromptIntent.IMAGE_GENERATION -> generativeModels.filter {
-                it.capability == ModelCapability.IMAGE.name
-            }
-            PromptIntent.VISION -> generativeModels.filter {
-                it.supportsCapability(ModelCapability.VISION)
-            }
+            PromptIntent.IMAGE_GENERATION,
+            PromptIntent.VISION -> emptyList()
             PromptIntent.CODING_AND_MATH,
             PromptIntent.DOCUMENT_LONG_CONTEXT,
             PromptIntent.QUICK_CHAT,
@@ -300,12 +280,19 @@ object HybridModelRouter {
 
     fun rankCloudModels(
         intent: PromptIntent,
-        providers: List<CloudProviderEntity>
+        providers: List<CloudProviderEntity>,
+        pausedProviderIds: Set<String> = emptySet()
     ): List<Pair<CloudProviderEntity, String>> {
         if (providers.isEmpty()) return emptyList()
+        val activeProviders = if (pausedProviderIds.isEmpty()) {
+            providers
+        } else {
+            providers.filterNot { it.id in pausedProviderIds }
+        }
+        if (activeProviders.isEmpty()) return emptyList()
         val scored = mutableListOf<Pair<Float, Pair<CloudProviderEntity, String>>>()
 
-        for (provider in providers) {
+        for (provider in activeProviders) {
             val type = runCatching { CloudProviderType.valueOf(provider.type) }
                 .getOrDefault(CloudProviderType.CUSTOM)
             val candidateModels = (listOf(provider.selectedModel) +

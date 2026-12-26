@@ -94,27 +94,7 @@ abstract class AsistenteAiDatabase : RoomDatabase() {
                                 "quantization = 'INT8 + VAD' WHERE id = 'sherpa_whisper_small'"
                         )
                         sqliteDb.execSQL(
-                            "UPDATE local_models SET downloadUrl = 'https://huggingface.co/FraserB-dev/sdxl-turbo-gguf/resolve/main/sdxl_turbo-q4_0.gguf' " +
-                                "WHERE id = 'sdxl_turbo_q4' AND downloadUrl LIKE '%sdxl_turbo-f16-q4_0.gguf%'"
-                        )
-                        sqliteDb.execSQL(
-                            "UPDATE local_models SET downloadUrl = 'https://huggingface.co/samoudi/sd-turbo-gguf/resolve/main/sd_turbo_q4_0.gguf', " +
-                                "sizeBytes = 1850000000 " +
-                                "WHERE id = 'sd_turbo_q4' AND downloadUrl LIKE '%leejet/SD-Turbo-gguf%'"
-                        )
-                        sqliteDb.execSQL(
-                            "UPDATE local_models SET capability = 'IMAGE', family = 'Image', " +
-                                "runtimeEngine = 'stable-diffusion.cpp' " +
-                                "WHERE isCustomImport = 1 AND capability != 'IMAGE' AND (" +
-                                "LOWER(name) LIKE '%stable%diffusion%' OR LOWER(name) LIKE '%stable%difusion%' OR " +
-                                "LOWER(filePath) LIKE '%stable%diffusion%' OR LOWER(filePath) LIKE '%stable%difusion%' OR " +
-                                "LOWER(name) LIKE '%sd_turbo%' OR LOWER(name) LIKE '%sd-turbo%' OR " +
-                                "LOWER(filePath) LIKE '%sd_turbo%' OR LOWER(filePath) LIKE '%sd-turbo%' OR " +
-                                "LOWER(name) LIKE '%sdxl%' OR LOWER(filePath) LIKE '%sdxl%' OR " +
-                                "LOWER(name) LIKE '%sd-v1%' OR LOWER(name) LIKE '%sd_v1%' OR " +
-                                "LOWER(filePath) LIKE '%sd-v1%' OR LOWER(filePath) LIKE '%sd_v1%' OR " +
-                                "LOWER(name) LIKE '%diffusion%' OR LOWER(filePath) LIKE '%diffusion%' OR " +
-                                "LOWER(name) LIKE '%flux%' OR LOWER(filePath) LIKE '%flux%')"
+                            "DELETE FROM local_models WHERE capability IN ('IMAGE', 'VISION')"
                         )
                     }
                 })
@@ -130,6 +110,7 @@ abstract class AsistenteAiDatabase : RoomDatabase() {
                 modelDao.deleteObsoleteSttModels(
                     listOf("sherpa_zipformer_es", "whisper_tiny_en", "whisper_tiny")
                 )
+                modelDao.deleteLocalVisionAndImageModels()
                 modelDao.insertAllIgnore(CatalogDefaults.localModels)
                 CatalogDefaults.localModels.forEach { item ->
                     modelDao.refreshCatalogMetadata(
@@ -425,170 +406,6 @@ object CatalogDefaults {
             downloadUrl = "https://huggingface.co/bartowski/Qwen2.5-14B-Instruct-GGUF/resolve/main/Qwen2.5-14B-Instruct-Q4_K_M.gguf",
             description = "Dense 14B desktop-grade model built exclusively for 16GB+ RAM super-flagship phones.",
             recommendedMinRamGb = 16,
-            isRecommended = false
-        ),
-
-        // VISION (also supports text CHAT)
-        LocalModelEntity(
-            id = "smolvlm_256m_vision",
-            name = "SmolVLM 256M Vision",
-            family = "SmolLM",
-            capability = ModelCapability.VISION.name,
-            secondaryCapabilities = ModelCapability.CHAT.name,
-            runtimeEngine = "llama.cpp (VLM)",
-            sizeBytes = 285_000_000L,
-            quantization = "Q8_0",
-            parameterBillions = 0.25f,
-            contextLimit = 4096,
-            downloadUrl = "https://huggingface.co/ggml-org/SmolVLM-256M-Instruct-GGUF/resolve/main/SmolVLM-256M-Instruct-Q8_0.gguf",
-            mmprojUrl = "https://huggingface.co/ggml-org/SmolVLM-256M-Instruct-GGUF/resolve/main/mmproj-SmolVLM-256M-Instruct-Q8_0.gguf",
-            description = "Compact multimodal vision-language model (includes mmproj) for low-end 3GB+ RAM photo & chat.",
-            recommendedMinRamGb = 3,
-            isRecommended = true
-        ),
-        LocalModelEntity(
-            id = "smolvlm_500m_vision",
-            name = "SmolVLM 500M Vision",
-            family = "SmolLM",
-            capability = ModelCapability.VISION.name,
-            secondaryCapabilities = ModelCapability.CHAT.name,
-            runtimeEngine = "llama.cpp (VLM)",
-            sizeBytes = 530_000_000L,
-            quantization = "Q8_0",
-            parameterBillions = 0.5f,
-            contextLimit = 4096,
-            downloadUrl = "https://huggingface.co/ggml-org/SmolVLM-500M-Instruct-GGUF/resolve/main/SmolVLM-500M-Instruct-Q8_0.gguf",
-            mmprojUrl = "https://huggingface.co/ggml-org/SmolVLM-500M-Instruct-GGUF/resolve/main/mmproj-SmolVLM-500M-Instruct-Q8_0.gguf",
-            description = "Balanced 500M vision-language model (includes mmproj) for OCR, image QA & text chat.",
-            recommendedMinRamGb = 4,
-            isRecommended = true
-        ),
-        LocalModelEntity(
-            id = "smolvlm2_2_2b_vision",
-            name = "SmolVLM2 2.2B Vision",
-            family = "SmolLM",
-            capability = ModelCapability.VISION.name,
-            secondaryCapabilities = ModelCapability.CHAT.name,
-            runtimeEngine = "llama.cpp (VLM)",
-            sizeBytes = 1_450_000_000L,
-            quantization = "Q4_K_M",
-            parameterBillions = 2.2f,
-            contextLimit = 4096,
-            downloadUrl = "https://huggingface.co/ggml-org/SmolVLM2-2.2B-Instruct-GGUF/resolve/main/SmolVLM2-2.2B-Instruct-Q4_K_M.gguf",
-            mmprojUrl = "https://huggingface.co/ggml-org/SmolVLM2-2.2B-Instruct-GGUF/resolve/main/mmproj-SmolVLM2-2.2B-Instruct-Q8_0.gguf",
-            description = "High-detail 2.2B vision-language model (includes mmproj) for 6GB+ RAM mid-range phones.",
-            recommendedMinRamGb = 6,
-            isRecommended = false
-        ),
-        LocalModelEntity(
-            id = "qwen25_vl_3b_vision",
-            name = "Qwen 2.5 VL 3B Vision",
-            family = "Qwen",
-            capability = ModelCapability.VISION.name,
-            secondaryCapabilities = ModelCapability.CHAT.name,
-            runtimeEngine = "llama.cpp (VLM)",
-            sizeBytes = 2_150_000_000L,
-            quantization = "Q4_K_M",
-            parameterBillions = 3.0f,
-            contextLimit = 8192,
-            downloadUrl = "https://huggingface.co/ggml-org/Qwen2.5-VL-3B-Instruct-GGUF/resolve/main/Qwen2.5-VL-3B-Instruct-Q4_K_M.gguf",
-            mmprojUrl = "https://huggingface.co/ggml-org/Qwen2.5-VL-3B-Instruct-GGUF/resolve/main/mmproj-Qwen2.5-VL-3B-Instruct-Q8_0.gguf",
-            description = "Multimodal 3B OCR, charts, and visual reasoning model (includes mmproj).",
-            recommendedMinRamGb = 6,
-            isRecommended = false
-        ),
-        LocalModelEntity(
-            id = "qwen25_vl_7b_vision",
-            name = "Qwen 2.5 VL 7B Vision",
-            family = "Qwen",
-            capability = ModelCapability.VISION.name,
-            secondaryCapabilities = ModelCapability.CHAT.name,
-            runtimeEngine = "llama.cpp (VLM)",
-            sizeBytes = 4_680_000_000L,
-            quantization = "Q4_K_M",
-            parameterBillions = 7.6f,
-            contextLimit = 8192,
-            downloadUrl = "https://huggingface.co/ggml-org/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/Qwen2.5-VL-7B-Instruct-Q4_K_M.gguf",
-            mmprojUrl = "https://huggingface.co/ggml-org/Qwen2.5-VL-7B-Instruct-GGUF/resolve/main/mmproj-Qwen2.5-VL-7B-Instruct-Q8_0.gguf",
-            description = "Flagship 7B multimodal vision + chat model for 8GB–12GB+ RAM high-end phones.",
-            recommendedMinRamGb = 8,
-            isRecommended = false
-        ),
-
-        // IMAGE
-        LocalModelEntity(
-            id = "sd_turbo_q4",
-            name = "SD-Turbo (Local Image Gen)",
-            family = "Image",
-            capability = ModelCapability.IMAGE.name,
-            runtimeEngine = "stable-diffusion.cpp",
-            sizeBytes = 1_850_000_000L,
-            quantization = "Q4_0",
-            parameterBillions = 1.0f,
-            contextLimit = 512,
-            downloadUrl = "https://huggingface.co/samoudi/sd-turbo-gguf/resolve/main/sd_turbo_q4_0.gguf",
-            description = "Fast on-device text-to-image generation in 1-4 steps via stable-diffusion.cpp.",
-            recommendedMinRamGb = 4,
-            isRecommended = true
-        ),
-        LocalModelEntity(
-            id = "sd_v15_q4",
-            name = "Stable Diffusion 1.5 (Q4)",
-            family = "Image",
-            capability = ModelCapability.IMAGE.name,
-            runtimeEngine = "stable-diffusion.cpp",
-            sizeBytes = 1_570_000_000L,
-            quantization = "Q4_0",
-            parameterBillions = 1.0f,
-            contextLimit = 512,
-            downloadUrl = "https://huggingface.co/second-state/stable-diffusion-v1-5-GGUF/resolve/main/stable-diffusion-v1-5-pruned-emaonly-Q4_0.gguf",
-            description = "Classic Stable Diffusion 1.5 Q4 quantized offline generator for illustrations & photos.",
-            recommendedMinRamGb = 4,
-            isRecommended = false
-        ),
-        LocalModelEntity(
-            id = "sd_v15_q8",
-            name = "Stable Diffusion 1.5 (Q8)",
-            family = "Image",
-            capability = ModelCapability.IMAGE.name,
-            runtimeEngine = "stable-diffusion.cpp",
-            sizeBytes = 1_760_000_000L,
-            quantization = "Q8_0",
-            parameterBillions = 1.0f,
-            contextLimit = 512,
-            downloadUrl = "https://huggingface.co/second-state/stable-diffusion-v1-5-GGUF/resolve/main/stable-diffusion-v1-5-pruned-emaonly-Q8_0.gguf",
-            description = "Higher-precision Q8 Stable Diffusion 1.5 model for 6GB+ RAM devices.",
-            recommendedMinRamGb = 6,
-            isRecommended = false
-        ),
-        LocalModelEntity(
-            id = "sdxl_turbo_q4",
-            name = "SDXL-Turbo (Local Image Gen)",
-            family = "Image",
-            capability = ModelCapability.IMAGE.name,
-            runtimeEngine = "stable-diffusion.cpp",
-            sizeBytes = 2_700_000_000L,
-            quantization = "Q4_0",
-            parameterBillions = 2.6f,
-            contextLimit = 512,
-            downloadUrl = "https://huggingface.co/FraserB-dev/sdxl-turbo-gguf/resolve/main/sdxl_turbo-q4_0.gguf",
-            description = "High-resolution SDXL-Turbo offline image generator for 8GB+ RAM phones.",
-            recommendedMinRamGb = 8,
-            isRecommended = false
-        ),
-        LocalModelEntity(
-            id = "flux1_schnell_q4",
-            name = "FLUX.1 Schnell (Q4)",
-            family = "Image",
-            capability = ModelCapability.IMAGE.name,
-            runtimeEngine = "stable-diffusion.cpp",
-            sizeBytes = 6_900_000_000L,
-            quantization = "Q4_K_S",
-            parameterBillions = 12.0f,
-            contextLimit = 512,
-            downloadUrl = "https://huggingface.co/city96/FLUX.1-schnell-gguf/resolve/main/flux1-schnell-Q4_K_S.gguf",
-            description = "Super-flagship 12B FLUX.1 Schnell local image generator for 12GB+ RAM devices.",
-            recommendedMinRamGb = 12,
             isRecommended = false
         ),
 

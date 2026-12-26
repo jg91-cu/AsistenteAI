@@ -322,18 +322,28 @@ private fun FloatingAgentOrbOverlayContent(
                             fontWeight = FontWeight.SemiBold,
                             color = primaryColor
                         )
-                        if (agentState.isOfflineVoice) {
-                            Surface(
-                                shape = RoundedCornerShape(8.dp),
-                                color = MaterialTheme.colorScheme.secondaryContainer
-                            ) {
-                                Text(
-                                    text = "Offline",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                                )
+                        Surface(
+                            shape = RoundedCornerShape(8.dp),
+                            color = if (agentState.isCloudConnected) {
+                                MaterialTheme.colorScheme.primaryContainer
+                            } else {
+                                MaterialTheme.colorScheme.secondaryContainer
                             }
+                        ) {
+                            Text(
+                                text = if (agentState.isCloudConnected) {
+                                    agentState.cloudStatusLabel.ifBlank { "Online" }
+                                } else {
+                                    "Offline"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (agentState.isCloudConnected) {
+                                    MaterialTheme.colorScheme.onPrimaryContainer
+                                } else {
+                                    MaterialTheme.colorScheme.onSecondaryContainer
+                                },
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            )
                         }
                     }
 

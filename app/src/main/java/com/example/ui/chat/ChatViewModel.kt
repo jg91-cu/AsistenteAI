@@ -25,6 +25,9 @@ import com.example.data.prefs.SpeechRecognitionMode
 import com.example.engine.BancaRemotaPluginExecutor
 import com.example.engine.BancaWorkflowPhase
 import com.example.engine.ChatMediaAction
+import com.example.engine.CloudConnectionStatus
+import com.example.engine.CloudProbeLogic
+import com.example.engine.CloudProviderHealthTracker
 import com.example.engine.ConversationMemoryHelper
 import com.example.engine.CustomInstructionsHelper
 import com.example.engine.DeviceAdvisor
@@ -79,6 +82,8 @@ data class ChatUiState(
     val enabledCloudProviders: List<CloudProviderEntity> = emptyList(),
     val engineState: LoadedEngineState = LoadedEngineState(),
     val isOnline: Boolean = false,
+    val isCheckingCloud: Boolean = false,
+    val cloudStatusLabel: String = "Offline",
     val pendingImageUri: Uri? = null,
     val pendingDocument: ParsedDocument? = null,
     val isGenerating: Boolean = false,
@@ -144,6 +149,7 @@ class ChatViewModel(
         container.bancaRemotaPluginExecutor.workflowPhase,
         container.devicePluginExecutor.mediaActionsByMessageId,
         container.devicePluginExecutor.isFlashlightOn,
+        container.cloudConnectivityMonitor.status,
         _localUi
     ) { values ->
         @Suppress("UNCHECKED_CAST")
@@ -167,7 +173,8 @@ class ChatViewModel(
         @Suppress("UNCHECKED_CAST")
         val mediaActions = values[10] as Map<String, ChatMediaAction>
         val isFlashlightOn = values[11] as Boolean
-        val local = values[12] as ChatUiState
+        val cloudStatus = values[12] as CloudConnectionStatus
+        val local = values[13] as ChatUiState
 
         val enabledProviders = providers.filter { it.isEnabled && it.hasConfiguredParameters() }
         val activeSession = sessions.firstOrNull { it.id == _activeSessionId.value }
@@ -183,9 +190,13 @@ class ChatViewModel(
             ?: downloads.values.firstOrNull { it.modelId.startsWith("sherpa_") }
 
         val hasGenerativeLocal = downloadedModels.any {
-            it.capability != ModelCapability.VOICE.name && it.capability != ModelCapability.AUDIO.name
-        } || engineState.loadedChatModel != null || engineState.loadedVisionModel != null || engineState.loadedImageModel != null
+            it.capability != ModelCapability.VOICE.name &&
+                it.capability != ModelCapability.AUDIO.name &&
+                it.capability != ModelCapability.IMAGE.name &&
+                it.capability != ModelCapability.VISION.name
+        } || engineState.loadedChatModel != null
         val hasConfiguredModels = hasGenerativeLocal || enabledProviders.isNotEmpty()
+        val resolvedOnline = cloudStatus.isReachable ?: local.isOnline
 
         local.copy(
             activeSession = activeSession,
@@ -195,6 +206,15 @@ class ChatViewModel(
             workflows = workflows,
             enabledCloudProviders = enabledProviders,
             engineState = engineState,
+            isOnline = resolvedOnline,
+            isCheckingCloud = cloudStatus.isChecking,
+            cloudStatusLabel = if (cloudStatus.isReachable != null) {
+                cloudStatus.sourceLabel
+            } else if (resolvedOnline) {
+                "Online"
+            } else {
+                "Offline"
+            },
             agentEnabled = settings.agentEnabled,
             agentBackgroundEnabled = settings.agentBackgroundEnabled,
             agentName = settings.agentName,
@@ -245,6 +265,22 @@ class ChatViewModel(
                     hasResolvedInitialSession = true
                 )
             }
+            val enabledProviders = runCatching {
+                cloudDao.getEnabledProvidersOnce().filter { it.hasConfiguredParameters() }
+            }.getOrDefault(emptyList())
+            val probedOnline = container.cloudConnectivityMonitor.probe(enabledProviders, force = true)
+            _localUi.update { it.copy(isOnline = probedOnline) }
+        }
+    }
+
+    fun refreshCloudConnection() {
+        viewModelScope.launch(Dispatchers.IO) {
+            container.cloudProviderHealthTracker.clearAll()
+            val enabledProviders = runCatching {
+                cloudDao.getEnabledProvidersOnce().filter { it.hasConfiguredParameters() }
+            }.getOrDefault(emptyList())
+            val reachable = container.cloudConnectivityMonitor.probe(enabledProviders, force = true)
+            _localUi.update { it.copy(isOnline = reachable) }
         }
     }
 
@@ -252,11 +288,22 @@ class ChatViewModel(
         val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
         val cb = object : ConnectivityManager.NetworkCallback() {
             override fun onAvailable(network: Network) {
-                _localUi.update { it.copy(isOnline = HybridModelRouter.isNetworkConnected(context)) }
+                viewModelScope.launch(Dispatchers.IO) {
+                    val enabledProviders = runCatching {
+                        cloudDao.getEnabledProvidersOnce().filter { it.hasConfiguredParameters() }
+                    }.getOrDefault(emptyList())
+                    val reachable = container.cloudConnectivityMonitor.probe(enabledProviders, force = true)
+                    _localUi.update { it.copy(isOnline = reachable) }
+                }
             }
 
             override fun onLost(network: Network) {
-                _localUi.update { it.copy(isOnline = HybridModelRouter.isNetworkConnected(context)) }
+                if (!HybridModelRouter.isNetworkConnected(context)) {
+                    container.cloudConnectivityMonitor.markUnreachable("Sin red")
+                    _localUi.update { it.copy(isOnline = false) }
+                } else {
+                    refreshCloudConnection()
+                }
             }
         }
         networkCallback = cb
@@ -997,45 +1044,26 @@ class ChatViewModel(
                 }
             } else {
                 val loadedChatModelId = container.localInferenceEngine.state.value.loadedChatModel?.id
-                val decision = if (isPluginServiceReq) {
-                    val intent = HybridModelRouter.classifyIntent(
-                        prompt = promptForModel,
-                        hasImage = false,
-                        hasDocument = false,
-                        wantsImageGen = false
+                val cloudReachable = if (currentUi.enabledCloudProviders.isNotEmpty() || settings.autoWebSearchEnabled) {
+                    container.cloudConnectivityMonitor.probe(
+                        enabledProviders = currentUi.enabledCloudProviders,
+                        force = false
                     )
-                    val localOnly = HybridModelRouter.pickBestLocalModel(
-                        intent = intent,
-                        readyModels = currentUi.downloadedLocalModels,
-                        loadedChatModelId = loadedChatModelId,
-                        isPluginRequest = true
-                    )
-                    if (localOnly != null) {
-                        HybridRouteDecision.UseLocal(
-                            model = localOnly,
-                            intent = intent,
-                            reason = "Plugin service forced to Local model",
-                            hasConfiguredCloudButUnreachable = currentUi.enabledCloudProviders.isNotEmpty()
-                        )
-                    } else {
-                        HybridRouteDecision.Unavailable(
-                            reason = appStrings.pluginHybridNeedsLocalModelMsg,
-                            cloudConnectionFailed = false,
-                            needsAnyModels = currentUi.downloadedLocalModels.isEmpty() && currentUi.enabledCloudProviders.isEmpty()
-                        )
-                    }
                 } else {
-                    HybridModelRouter.route(
-                        context = context,
-                        prompt = promptForModel,
-                        hasImage = imgUri != null,
-                        hasDocument = hasDocument,
-                        wantsImageGen = effectiveWantsImageGen,
-                        downloadedLocalModels = currentUi.downloadedLocalModels,
-                        cloudProviders = currentUi.enabledCloudProviders,
-                        loadedChatModelId = loadedChatModelId
-                    )
+                    HybridModelRouter.isNetworkConnected(context)
                 }
+                val decision = HybridModelRouter.route(
+                    context = context,
+                    prompt = promptForModel,
+                    hasImage = imgUri != null,
+                    hasDocument = hasDocument,
+                    wantsImageGen = effectiveWantsImageGen,
+                    downloadedLocalModels = currentUi.downloadedLocalModels,
+                    cloudProviders = currentUi.enabledCloudProviders,
+                    loadedChatModelId = loadedChatModelId,
+                    cloudReachable = cloudReachable,
+                    pausedProviderIds = container.cloudProviderHealthTracker.getPausedProviderIds()
+                )
 
                 val webSearchContext = if (
                     (decision is HybridRouteDecision.UseCloud || decision is HybridRouteDecision.UseLocal) &&
@@ -1044,7 +1072,7 @@ class ChatViewModel(
                     !effectiveWantsImageGen &&
                     imgUri == null &&
                     !hasDocument &&
-                    HybridModelRouter.hasValidatedInternet(context) &&
+                    cloudReachable &&
                     WebSearchLogic.needsWebSearch(promptForModel)
                 ) {
                     setAssistantActivity(
@@ -1145,11 +1173,30 @@ class ChatViewModel(
                                     )
                                 }
                                 cloudSucceeded = true
+                                container.cloudProviderHealthTracker.recordSuccess(chosenProvider.id)
+                                container.cloudConnectivityMonitor.markReachable(chosenProvider.displayName)
                                 break
                             } catch (ce: kotlinx.coroutines.CancellationException) {
                                 throw ce
-                            } catch (_: Exception) {
-                                // Silently try next cloud candidate or transparent local fallback
+                            } catch (ex: Exception) {
+                                val msg = ex.message.orEmpty()
+                                val statusCode = CloudProviderHealthTracker.extractHttpStatus(msg)
+                                container.cloudProviderHealthTracker.recordFailure(
+                                    providerId = chosenProvider.id,
+                                    errorMessage = msg,
+                                    httpStatus = statusCode
+                                )
+                                val shouldReprobe = CloudProbeLogic.isConnectivityThrowable(ex) ||
+                                    CloudProbeLogic.shouldReprobeAfterCloudError(msg, statusCode)
+                                if (shouldReprobe) {
+                                    val stillOnline = container.cloudConnectivityMonitor.probe(
+                                        enabledProviders = currentUi.enabledCloudProviders,
+                                        force = true
+                                    )
+                                    if (!stillOnline) {
+                                        break
+                                    }
+                                }
                             }
                         }
 
@@ -1587,7 +1634,12 @@ class ChatViewModel(
             wantsImageGen = false,
             downloadedLocalModels = currentUi.downloadedLocalModels,
             cloudProviders = currentUi.enabledCloudProviders,
-            loadedChatModelId = container.localInferenceEngine.state.value.loadedChatModel?.id
+            loadedChatModelId = container.localInferenceEngine.state.value.loadedChatModel?.id,
+            cloudReachable = container.cloudConnectivityMonitor.probe(
+                enabledProviders = currentUi.enabledCloudProviders,
+                force = false
+            ),
+            pausedProviderIds = container.cloudProviderHealthTracker.getPausedProviderIds()
         )
         if (visionDecision is HybridRouteDecision.Unavailable) {
             chatDao.upsertMessage(

@@ -729,16 +729,19 @@ class ModelDownloadManager(
                         ?: extractedFiles.maxByOrNull { it.length() }
                         ?: error("El archivo comprimido no contiene un modelo válido.")
 
-                    val resolvedCap = manifest?.capability
-                        ?: if (mmprojFile != null) ModelCapability.VISION.name
-                        else (capability ?: detectCapability(originalName) ?: detectCapability(mainFile.name) ?: ModelCapability.CHAT).name
-                    val resolvedEngine = manifest?.runtimeEngine
-                        ?: when (ModelCapability.valueOf(resolvedCap)) {
-                            ModelCapability.IMAGE -> "stable-diffusion.cpp"
-                            ModelCapability.AUDIO, ModelCapability.VOICE -> "sherpa-onnx"
-                            ModelCapability.VISION -> "llama.cpp (VLM)"
-                            ModelCapability.CHAT -> "llama.cpp"
-                        }
+                    val rawCap = manifest?.capability
+                        ?: (capability ?: detectCapability(originalName) ?: detectCapability(mainFile.name) ?: ModelCapability.CHAT).name
+                    val resolvedCap = if (rawCap == ModelCapability.IMAGE.name || rawCap == ModelCapability.VISION.name) {
+                        ModelCapability.CHAT.name
+                    } else {
+                        rawCap
+                    }
+                    val resolvedEngine = manifest?.runtimeEngine?.takeUnless {
+                        it.contains("stable-diffusion", ignoreCase = true) || it.contains("VLM", ignoreCase = true)
+                    } ?: when (ModelCapability.valueOf(resolvedCap)) {
+                        ModelCapability.AUDIO, ModelCapability.VOICE -> "sherpa-onnx"
+                        else -> "llama.cpp"
+                    }
                     val existingCatalog = modelDao.getModelById(targetId)
                     val entity = LocalModelEntity(
                         id = targetId,
@@ -776,14 +779,17 @@ class ModelDownloadManager(
                     }
                 } ?: error("Could not read selected model file.")
 
-                val resolvedCap = capability ?: detectCapability(originalName) ?: ModelCapability.CHAT
+                val rawResolvedCap = capability ?: detectCapability(originalName) ?: ModelCapability.CHAT
+                val resolvedCap = if (rawResolvedCap == ModelCapability.IMAGE || rawResolvedCap == ModelCapability.VISION) {
+                    ModelCapability.CHAT
+                } else {
+                    rawResolvedCap
+                }
                 val family = detectFamily(originalName)
                 val quant = detectQuantization(originalName)
                 val engine = when (resolvedCap) {
-                    ModelCapability.IMAGE -> "stable-diffusion.cpp"
                     ModelCapability.AUDIO, ModelCapability.VOICE -> "sherpa-onnx"
-                    ModelCapability.VISION -> "llama.cpp (VLM)"
-                    ModelCapability.CHAT -> "llama.cpp"
+                    else -> "llama.cpp"
                 }
 
                 val entity = LocalModelEntity(
@@ -1287,8 +1293,6 @@ class ModelDownloadManager(
                 .replace(Regex("\\p{InCombiningDiacriticalMarks}+"), "")
                 .lowercase()
             return when {
-                imageModelRegex.containsMatchIn(clean) -> ModelCapability.IMAGE
-                visionModelRegex.containsMatchIn(clean) -> ModelCapability.VISION
                 voiceModelRegex.containsMatchIn(clean) -> ModelCapability.VOICE
                 else -> null
             }

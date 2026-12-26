@@ -65,29 +65,23 @@ class HybridRoutingAndCompatibilityTest {
     }
 
     @Test
-    fun catalog_hasExpandedMultiTierModelsAcrossAllCategoriesAndMultiCategoryVlm() {
+    fun catalog_excludesLocalVisionAndImageModelsAndKeepsChatAndVoice() {
         val byCap = CatalogDefaults.localModels.groupBy { it.capability }
         assertTrue((byCap[ModelCapability.CHAT.name]?.size ?: 0) >= 16)
-        assertTrue((byCap[ModelCapability.VISION.name]?.size ?: 0) >= 5)
-        assertTrue((byCap[ModelCapability.IMAGE.name]?.size ?: 0) >= 5)
+        assertNull(byCap[ModelCapability.VISION.name])
+        assertNull(byCap[ModelCapability.IMAGE.name])
         assertTrue((byCap[ModelCapability.VOICE.name]?.size ?: 0) >= 5)
         assertNull(byCap[ModelCapability.AUDIO.name])
 
-        // Vision models also appear under Chat capability
         val chatCapableCount = CatalogDefaults.localModels.count { it.supportsCapability(ModelCapability.CHAT) }
-        assertTrue(chatCapableCount >= 21)
-        val vlm = CatalogDefaults.localModels.first { it.id == "smolvlm_500m_vision" }
-        assertTrue(vlm.supportsCapability(ModelCapability.VISION))
-        assertTrue(vlm.supportsCapability(ModelCapability.CHAT))
+        assertTrue(chatCapableCount >= 16)
     }
 
     @Test
     fun hybridRouter_picksBestLocalModelPerIntentAndReusesLoadedRamModel() {
         val downloadedPool = listOf(
             CatalogDefaults.localModels.first { it.id == "smollm2_360m_q8" },
-            CatalogDefaults.localModels.first { it.id == "qwen25_coder_3b_q4km" },
-            CatalogDefaults.localModels.first { it.id == "smolvlm_500m_vision" },
-            CatalogDefaults.localModels.first { it.id == "sd_v15_q8" }
+            CatalogDefaults.localModels.first { it.id == "qwen25_coder_3b_q4km" }
         )
 
         val codingPick = HybridModelRouter.pickBestLocalModel(PromptIntent.CODING_AND_MATH, downloadedPool)
@@ -104,11 +98,8 @@ class HybridRoutingAndCompatibilityTest {
         )
         assertEquals("qwen25_coder_3b_q4km", quickWarmPick?.id)
 
-        val visionPick = HybridModelRouter.pickBestLocalModel(PromptIntent.VISION, downloadedPool)
-        assertEquals("smolvlm_500m_vision", visionPick?.id)
-
-        val imagePick = HybridModelRouter.pickBestLocalModel(PromptIntent.IMAGE_GENERATION, downloadedPool)
-        assertEquals("sd_v15_q8", imagePick?.id)
+        assertNull(HybridModelRouter.pickBestLocalModel(PromptIntent.VISION, downloadedPool))
+        assertNull(HybridModelRouter.pickBestLocalModel(PromptIntent.IMAGE_GENERATION, downloadedPool))
     }
 
     @Test
@@ -153,18 +144,23 @@ class HybridRoutingAndCompatibilityTest {
 
     @Test
     fun hybridRouter_enforcesStrictCapabilitiesAndPrefersLightweightForPlugins() {
-        val imageOnly = listOf(CatalogDefaults.localModels.first { it.id == "sd_v15_q8" })
-        assertNull(HybridModelRouter.pickBestLocalModel(PromptIntent.QUICK_CHAT, imageOnly))
-        assertNull(HybridModelRouter.pickBestLocalModel(PromptIntent.VISION, imageOnly))
-
         val chatOnly = listOf(CatalogDefaults.localModels.first { it.id == "qwen25_1_5b_q4km" })
         assertNull(HybridModelRouter.pickBestLocalModel(PromptIntent.VISION, chatOnly))
         assertNull(HybridModelRouter.pickBestLocalModel(PromptIntent.IMAGE_GENERATION, chatOnly))
 
-        // VLM supports both VISION and CHAT
-        val vlmOnly = listOf(CatalogDefaults.localModels.first { it.id == "smolvlm_500m_vision" })
-        assertEquals("smolvlm_500m_vision", HybridModelRouter.pickBestLocalModel(PromptIntent.VISION, vlmOnly)?.id)
-        assertEquals("smolvlm_500m_vision", HybridModelRouter.pickBestLocalModel(PromptIntent.QUICK_CHAT, vlmOnly)?.id)
+        val legacyVision = chatOnly.first().copy(
+            id = "legacy_vlm",
+            capability = ModelCapability.VISION.name,
+            secondaryCapabilities = ModelCapability.CHAT.name
+        )
+        val legacyImage = chatOnly.first().copy(
+            id = "legacy_sd",
+            capability = ModelCapability.IMAGE.name
+        )
+        assertNull(HybridModelRouter.pickBestLocalModel(PromptIntent.VISION, listOf(legacyVision)))
+        assertNull(HybridModelRouter.pickBestLocalModel(PromptIntent.QUICK_CHAT, listOf(legacyVision)))
+        assertNull(HybridModelRouter.pickBestLocalModel(PromptIntent.IMAGE_GENERATION, listOf(legacyImage)))
+        assertNull(HybridModelRouter.pickBestLocalModel(PromptIntent.QUICK_CHAT, listOf(legacyImage)))
 
         // Plugin requests prefer lightweight 0.6B-2.2B models over 7B models when cold, or reuse warm RAM
         val chatPool = listOf(
