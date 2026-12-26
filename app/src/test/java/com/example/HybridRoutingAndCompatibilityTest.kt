@@ -241,5 +241,53 @@ class HybridRoutingAndCompatibilityTest {
             "¿Te gustaría saber algo más en específico?"
         assertFalse(HybridModelRouter.asksClarifyingQuestionInsteadOfAnswering(longDetailedReply))
     }
+
+    @Test
+    fun hybridRouter_routesImageGenerationStrictlyToCompatibleCloudProviders() {
+        val deepseek = CloudProviderEntity(
+            id = "provider_deepseek",
+            type = CloudProviderType.DEEPSEEK.name,
+            displayName = "DeepSeek",
+            baseUrl = "https://api.deepseek.com/v1",
+            apiKey = "sk-ds",
+            selectedModel = "deepseek-chat",
+            availableModelsCsv = "deepseek-chat",
+            isEnabled = true,
+            isConfigured = true,
+            lastTestedOk = true
+        )
+        val gemini = CloudProviderEntity(
+            id = "provider_gemini",
+            type = CloudProviderType.GEMINI.name,
+            displayName = "Google Gemini",
+            baseUrl = "https://generativelanguage.googleapis.com/v1beta",
+            apiKey = "AIza-test",
+            selectedModel = "gemini-2.5-flash",
+            availableModelsCsv = "gemini-2.5-flash,gemini-2.5-flash-image",
+            isEnabled = true,
+            isConfigured = true,
+            lastTestedOk = true
+        )
+        val openai = CloudProviderEntity(
+            id = "provider_openai",
+            type = CloudProviderType.OPENAI.name,
+            displayName = "OpenAI",
+            baseUrl = "https://api.openai.com/v1",
+            apiKey = "sk-oa",
+            selectedModel = "gpt-4o-mini",
+            availableModelsCsv = "gpt-4o-mini,gpt-image-1",
+            isEnabled = true,
+            isConfigured = true,
+            lastTestedOk = true
+        )
+
+        assertTrue(HybridModelRouter.rankCloudModels(PromptIntent.IMAGE_GENERATION, listOf(deepseek)).isEmpty())
+        val ranked = HybridModelRouter.rankCloudModels(PromptIntent.IMAGE_GENERATION, listOf(deepseek, openai, gemini))
+        assertEquals(2, ranked.size)
+        assertEquals("provider_gemini", ranked[0].first.id)
+        assertEquals("gemini-2.5-flash-image", ranked[0].second)
+        assertEquals("provider_openai", ranked[1].first.id)
+        assertEquals("gpt-image-1", ranked[1].second)
+    }
 }
 

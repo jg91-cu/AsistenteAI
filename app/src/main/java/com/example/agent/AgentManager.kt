@@ -723,9 +723,19 @@ class AgentManager(
         }
     }
 
-    fun speakAssistantReply(rawText: String, forceSpeak: Boolean = false) {
+    fun speakAssistantReply(
+        rawText: String,
+        forceSpeak: Boolean = false,
+        userPrompt: String? = null,
+        isTimeResponse: Boolean = false
+    ) {
         if (!forceSpeak && !currentSettings.agentEnabled) return
-        val cleaned = cleanMarkdownForSpeech(rawText)
+        val cleaned = SpeechTextNormalizer.formatForSpeech(
+            rawText = rawText,
+            userPrompt = userPrompt,
+            languageCode = currentSettings.languageCode,
+            isTimeResponse = isTimeResponse
+        )
         if (cleaned.isBlank()) return
         listenCommandAfterUtteranceId = null
         speakInternal(cleaned, "reply_${UUID.randomUUID()}")
@@ -1267,6 +1277,7 @@ class AgentManager(
             var responseText = ""
             var modelLabel = settings.agentName
             var etecsaExecutedViaVoice = false
+            var isTimeDirectReply = false
 
             suspend fun flushStreamingAssistant(content: String, label: String) {
                 _state.update { it.copy(overlayResponseText = content) }
@@ -1294,12 +1305,13 @@ class AgentManager(
                     if (isEtecsaPluginReq) add(etecsaPluginExecutor.buildPromptCapabilitiesBlock(settings))
                     if (isBancaPluginReq) add(bancaRemotaPluginExecutor.buildPromptCapabilitiesBlock(settings))
                 }.filter { it.isNotBlank() }.joinToString("\n\n")
+                val liveClockBlock = buildLiveClockContext(settings.languageCode)
                 val effectiveLocalSystemPrompt = CustomInstructionsHelper.composeSystemPrompt(
                     baseSystemPrompt = settings.defaultSystemPrompt,
                     settings = settings,
                     sessionTopicSummary = session.topicSummary,
                     pluginCapabilitiesBlock = pluginBlock
-                )
+                ) + "\n\n$liveClockBlock"
 
                 run {
                     val directDevice = devicePluginExecutor.tryHandleDirectCommand(prompt, settings)
@@ -1319,6 +1331,9 @@ class AgentManager(
                         if (directPlugin.toolUsed.startsWith("ETECSA")) {
                             etecsaExecutedViaVoice = true
                         }
+                        if (directPlugin.toolUsed == "TIME") {
+                            isTimeDirectReply = true
+                        }
                         directPlugin.mediaAction?.let { action ->
                             devicePluginExecutor.recordMediaAction(assistantMsgId, action)
                         }
@@ -1334,7 +1349,7 @@ class AgentManager(
                             settings = settings,
                             sessionTopicSummary = cloudTopicSummary,
                             pluginCapabilitiesBlock = ""
-                        )
+                        ) + "\n\n$liveClockBlock"
 
                         val appStrings = stringsForLanguage(settings.languageCode)
                         val loadedChatModelId = localInferenceEngine.state.value.loadedChatModel?.id
@@ -1564,7 +1579,11 @@ class AgentManager(
                     overlayResponseText = finalResponse
                 )
             }
-            speakAssistantReply(finalResponse)
+            speakAssistantReply(
+                rawText = finalResponse,
+                userPrompt = prompt,
+                isTimeResponse = isTimeDirectReply
+            )
         }
     }
 
@@ -1723,13 +1742,19 @@ class AgentManager(
         return exactRemoved
     }
 
-    private fun cleanMarkdownForSpeech(text: String): String {
-        return text
-            .replace(Regex("```[\\s\\S]*?```"), " ")
-            .replace(Regex("[*#_`~>|]"), " ")
-            .replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
-            .replace(Regex("\\s+"), " ")
-            .trim()
-            .take(1200)
+    private fun buildLiveClockContext(languageCode: String): String {
+        val now = java.util.Date()
+        val isEs = languageCode.lowercase().startsWith("es")
+        val locale = if (isEs) Locale("es", "ES") else Locale.getDefault()
+        val timeFmt = java.text.SimpleDateFormat("HH:mm", locale)
+        val dateFmt = if (isEs) {
+            java.text.SimpleDateFormat("EEEE, d 'de' MMMM 'de' yyyy", locale)
+        } else {
+            java.text.SimpleDateFormat("EEEE, MMM d, yyyy", locale)
+        }
+        val zoneId = java.util.TimeZone.getDefault().id
+        return "[CURRENT DEVICE DATE & TIME]\n" +
+            "Local device clock right now: ${timeFmt.format(now)}, ${dateFmt.format(now)} ($zoneId).\n" +
+            "If the user asks for the time without naming another location, use this phone clock value directly. Do NOT claim you lack a clock."
     }
 }

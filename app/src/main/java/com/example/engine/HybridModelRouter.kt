@@ -132,16 +132,6 @@ object HybridModelRouter {
         val hasLanOrWifi = isNetworkConnected(context)
         val hasInternet = cloudReachable ?: hasLanOrWifi
 
-        // Local image generation models have been removed from the catalog.
-        if (intent == PromptIntent.IMAGE_GENERATION) {
-            return HybridRouteDecision.Unavailable(
-                reason = "Los modelos locales de generación de imágenes fueron eliminados.",
-                cloudConnectionFailed = false,
-                needsAnyModels = readyLocalModels.isEmpty() && enabledCloudProviders.isEmpty(),
-                missingImageModel = true
-            )
-        }
-
         val reachableCloudProviders = enabledCloudProviders.filter { provider ->
             val type = runCatching { CloudProviderType.valueOf(provider.type) }
                 .getOrDefault(CloudProviderType.CUSTOM)
@@ -151,6 +141,30 @@ object HybridModelRouter {
                 }
                 else -> hasInternet
             }
+        }
+
+        // Image generation runs exclusively on compatible Cloud AI providers (OpenAI / Google Gemini).
+        if (intent == PromptIntent.IMAGE_GENERATION) {
+            val imageCapableReachable = reachableCloudProviders.filter { supportsCloudImageGeneration(it) }
+            val imageCandidates = rankCloudModels(intent, imageCapableReachable, pausedProviderIds)
+            if (imageCandidates.isNotEmpty()) {
+                return HybridRouteDecision.UseCloud(
+                    candidates = imageCandidates,
+                    intent = intent,
+                    fallbackLocalModel = null
+                )
+            }
+            val hasAnyImageCloud = enabledCloudProviders.any { supportsCloudImageGeneration(it) }
+            return HybridRouteDecision.Unavailable(
+                reason = if (hasAnyImageCloud && !hasInternet) {
+                    "Sin conexión para generar imágenes en la nube."
+                } else {
+                    "Para generar imágenes necesitas conexión y una IA en la nube compatible (OpenAI o Google Gemini) configurada en Modelos."
+                },
+                cloudConnectionFailed = hasAnyImageCloud && !hasInternet,
+                needsAnyModels = !hasAnyImageCloud,
+                missingImageModel = true
+            )
         }
 
         if (reachableCloudProviders.isNotEmpty()) {
@@ -347,7 +361,13 @@ object HybridModelRouter {
                         else score += 60f
                     }
                     PromptIntent.IMAGE_GENERATION -> {
-                        score += 40f
+                        if (!supportsCloudImageGeneration(provider)) continue
+                        score += 300f
+                        if ("gpt-image" in m || "dall-e" in m || "flash-image" in m || "image-generation" in m || "imagen" in m) {
+                            score += 180f
+                        }
+                        if (type == CloudProviderType.GEMINI) score += 20f
+                        if (type == CloudProviderType.OPENAI) score += 15f
                     }
                 }
 
@@ -355,9 +375,20 @@ object HybridModelRouter {
             }
         }
 
-        return scored
+        val sorted = scored
             .sortedByDescending { it.first }
             .map { it.second }
+        return if (intent == PromptIntent.IMAGE_GENERATION) {
+            sorted.distinctBy { it.first.id }
+        } else {
+            sorted
+        }
+    }
+
+    fun supportsCloudImageGeneration(provider: CloudProviderEntity): Boolean {
+        val type = runCatching { CloudProviderType.valueOf(provider.type) }
+            .getOrDefault(CloudProviderType.CUSTOM)
+        return type == CloudProviderType.OPENAI || type == CloudProviderType.GEMINI
     }
 
     fun pickBestCloudModel(

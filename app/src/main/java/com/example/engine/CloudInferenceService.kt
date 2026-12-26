@@ -632,4 +632,234 @@ class CloudInferenceService(
             mime to Base64.encodeToString(bytes, Base64.NO_WRAP)
         }.getOrNull()
     }
+
+    /**
+     * Generates an image via a compatible Cloud AI provider (OpenAI or Google Gemini)
+     * and saves it inside `filesDir/generated_images`. Returns `(localFilePath, modelUsed)`.
+     */
+    suspend fun generateImage(
+        provider: CloudProviderEntity,
+        prompt: String
+    ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val type = runCatching { CloudProviderType.valueOf(provider.type) }
+                .getOrDefault(CloudProviderType.CUSTOM)
+            if (type != CloudProviderType.OPENAI && type != CloudProviderType.GEMINI) {
+                error("${provider.displayName} no soporta generación de imágenes en la nube.")
+            }
+
+            val now = System.currentTimeMillis()
+            keyPoolStore.clearExpiredCooldowns(now)
+            val poolConfig = keyPoolStore.getConfig(provider.id)
+            val candidateKeys = CloudKeyRotationHelper.buildOrderedKeys(provider.apiKey, poolConfig, now)
+            if (candidateKeys.isEmpty()) {
+                error("Se requiere una API key válida de ${provider.displayName} para generar imágenes.")
+            }
+
+            val knownModels = (provider.availableModelsCsv.split(',') + listOf(provider.selectedModel))
+                .map { it.trim() }
+                .filter { it.isNotEmpty() }
+                .distinct()
+
+            var lastError: Throwable? = null
+            for (resolvedKey in candidateKeys) {
+                val res = when (type) {
+                    CloudProviderType.OPENAI -> generateOpenAiImage(provider, resolvedKey.apiKey, prompt, knownModels)
+                    CloudProviderType.GEMINI -> generateGeminiImage(provider, resolvedKey.apiKey, prompt, knownModels)
+                    else -> Result.failure(IllegalStateException("Proveedor no compatible para imágenes."))
+                }
+                if (res.isSuccess) return@runCatching res.getOrThrow()
+                val err = res.exceptionOrNull()!!
+                lastError = err
+                val statusCode = CloudProviderHealthTracker.extractHttpStatus(err.message.orEmpty()) ?: 0
+                if (CloudKeyRotationHelper.isQuotaExhaustedError(statusCode, err.message.orEmpty())) {
+                    keyPoolStore.markKeyExhausted(
+                        providerId = provider.id,
+                        keyValue = resolvedKey.apiKey,
+                        primaryKey = provider.apiKey,
+                        untilMs = CloudKeyRotationHelper.nextLocalMidnightMs()
+                    )
+                    continue
+                }
+                throw err
+            }
+            throw (lastError ?: IllegalStateException("No se pudo generar la imagen en ${provider.displayName}."))
+        }
+    }
+
+    private fun generateOpenAiImage(
+        provider: CloudProviderEntity,
+        apiKey: String,
+        prompt: String,
+        knownModels: List<String>
+    ): Result<Pair<String, String>> = runCatching {
+        val cleanBase = provider.baseUrl.trimEnd('/')
+        val discoveredImageModels = knownModels.filter { m ->
+            val l = m.lowercase()
+            "gpt-image" in l || "dall-e" in l
+        }
+        val candidateModels = (discoveredImageModels + listOf("gpt-image-1", "dall-e-3")).distinct()
+        var lastError: Throwable? = null
+
+        for (modelId in candidateModels) {
+            val isDallE = modelId.lowercase().startsWith("dall-e")
+            val bodyJson = buildJsonObject {
+                put("model", modelId)
+                put("prompt", prompt)
+                put("n", 1)
+                put("size", "1024x1024")
+                if (isDallE) {
+                    put("response_format", "b64_json")
+                }
+            }.toString()
+            val req = Request.Builder()
+                .url("$cleanBase/images/generations")
+                .addHeader("Authorization", "Bearer $apiKey")
+                .post(bodyJson.toRequestBody(jsonMediaType))
+                .build()
+
+            val callResult = executeWithAutoProxy(req)
+            val outcome = callResult.response.use { resp ->
+                val raw = callResult.prefetchedErrorBody ?: resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    Result.failure<Pair<String, String>>(
+                        IllegalStateException("HTTP ${resp.code}: ${raw.take(260).ifBlank { resp.message }}")
+                    )
+                } else {
+                    val dataArr = runCatching { json.parseToJsonElement(raw).jsonObject["data"]?.jsonArray }
+                        .getOrNull()
+                    val firstObj = dataArr?.firstOrNull()?.jsonObject
+                    val b64 = firstObj?.get("b64_json")?.jsonPrimitive?.contentOrNull
+                    val imgUrl = firstObj?.get("url")?.jsonPrimitive?.contentOrNull
+                    val bytes = when {
+                        !b64.isNullOrBlank() -> Base64.decode(b64, Base64.DEFAULT)
+                        !imgUrl.isNullOrBlank() -> downloadImageBytes(imgUrl)
+                        else -> null
+                    }
+                    if (bytes == null || bytes.isEmpty()) {
+                        Result.failure(IllegalStateException("La respuesta de ${provider.displayName} no incluyó ninguna imagen."))
+                    } else {
+                        Result.success(saveCloudImageBytes(bytes, "png") to modelId)
+                    }
+                }
+            }
+            if (outcome.isSuccess) return@runCatching outcome.getOrThrow()
+            val err = outcome.exceptionOrNull()!!
+            lastError = err
+            val msg = err.message.orEmpty()
+            val code = CloudProviderHealthTracker.extractHttpStatus(msg) ?: 0
+            if (code !in listOf(400, 403, 404) && !CloudKeyRotationHelper.isModelUnavailableError(code, msg)) {
+                throw err
+            }
+        }
+        throw (lastError ?: IllegalStateException("Ningún modelo de imagen de OpenAI respondió."))
+    }
+
+    private fun generateGeminiImage(
+        provider: CloudProviderEntity,
+        apiKey: String,
+        prompt: String,
+        knownModels: List<String>
+    ): Result<Pair<String, String>> = runCatching {
+        val cleanBase = provider.baseUrl.trimEnd('/')
+        val discoveredImageModels = knownModels.filter { m ->
+            val l = m.lowercase()
+            "image" in l && "imagen" !in l
+        }
+        val candidateModels = (
+            discoveredImageModels + listOf(
+                "gemini-2.5-flash-image",
+                "gemini-2.5-flash-image-preview",
+                "gemini-2.0-flash-preview-image-generation",
+                "gemini-2.0-flash-exp-image-generation"
+            )
+            ).distinct()
+        var lastError: Throwable? = null
+
+        for (modelId in candidateModels) {
+            val bodyJson = buildJsonObject {
+                put("contents", buildJsonArray {
+                    add(buildJsonObject {
+                        put("parts", buildJsonArray {
+                            add(buildJsonObject { put("text", prompt) })
+                        })
+                    })
+                })
+                put("generationConfig", buildJsonObject {
+                    put("responseModalities", buildJsonArray {
+                        add(kotlinx.serialization.json.JsonPrimitive("TEXT"))
+                        add(kotlinx.serialization.json.JsonPrimitive("IMAGE"))
+                    })
+                })
+            }.toString()
+            val req = Request.Builder()
+                .url("$cleanBase/models/$modelId:generateContent?key=$apiKey")
+                .post(bodyJson.toRequestBody(jsonMediaType))
+                .build()
+
+            val callResult = executeWithAutoProxy(req)
+            val outcome = callResult.response.use { resp ->
+                val raw = callResult.prefetchedErrorBody ?: resp.body?.string().orEmpty()
+                if (!resp.isSuccessful) {
+                    Result.failure<Pair<String, String>>(
+                        IllegalStateException("HTTP ${resp.code}: ${raw.take(260).ifBlank { resp.message }}")
+                    )
+                } else {
+                    val root = runCatching { json.parseToJsonElement(raw).jsonObject }.getOrNull()
+                    val parts = root?.get("candidates")?.jsonArray?.firstOrNull()
+                        ?.jsonObject?.get("content")?.jsonObject?.get("parts")?.jsonArray
+                    var imgData: String? = null
+                    var imgMime = "image/png"
+                    if (parts != null) {
+                        for (partEl in parts) {
+                            val inline = runCatching { partEl.jsonObject["inlineData"]?.jsonObject }.getOrNull()
+                                ?: runCatching { partEl.jsonObject["inline_data"]?.jsonObject }.getOrNull()
+                            val data = inline?.get("data")?.jsonPrimitive?.contentOrNull
+                            if (!data.isNullOrBlank()) {
+                                imgData = data
+                                imgMime = inline["mimeType"]?.jsonPrimitive?.contentOrNull
+                                    ?: inline["mime_type"]?.jsonPrimitive?.contentOrNull
+                                    ?: "image/png"
+                                break
+                            }
+                        }
+                    }
+                    if (imgData.isNullOrBlank()) {
+                        Result.failure(IllegalStateException("Gemini no devolvió imagen para este prompt."))
+                    } else {
+                        val ext = when {
+                            "jpeg" in imgMime || "jpg" in imgMime -> "jpg"
+                            "webp" in imgMime -> "webp"
+                            else -> "png"
+                        }
+                        val bytes = Base64.decode(imgData, Base64.DEFAULT)
+                        Result.success(saveCloudImageBytes(bytes, ext) to modelId)
+                    }
+                }
+            }
+            if (outcome.isSuccess) return@runCatching outcome.getOrThrow()
+            val err = outcome.exceptionOrNull()!!
+            lastError = err
+            val msg = err.message.orEmpty()
+            val code = CloudProviderHealthTracker.extractHttpStatus(msg) ?: 0
+            if (code !in listOf(400, 403, 404) && !CloudKeyRotationHelper.isModelUnavailableError(code, msg)) {
+                throw err
+            }
+        }
+        throw (lastError ?: IllegalStateException("Ningún modelo de imagen de Google Gemini respondió."))
+    }
+
+    private fun downloadImageBytes(url: String): ByteArray? = runCatching {
+        val req = Request.Builder().url(url).get().build()
+        okHttpClient.newCall(req).execute().use { resp ->
+            if (resp.isSuccessful) resp.body?.bytes() else null
+        }
+    }.getOrNull()
+
+    private fun saveCloudImageBytes(bytes: ByteArray, ext: String): String {
+        val dir = java.io.File(context.filesDir, "generated_images").apply { mkdirs() }
+        val file = java.io.File(dir, "cloud_${System.currentTimeMillis()}.$ext")
+        file.writeBytes(bytes)
+        return file.absolutePath
+    }
 }

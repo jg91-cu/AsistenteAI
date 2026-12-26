@@ -1040,7 +1040,12 @@ class ChatViewModel(
                     )
                 }
                 if (speakReply) {
-                    container.agentManager.speakAssistantReply(directPlugin.message, forceSpeak = true)
+                    container.agentManager.speakAssistantReply(
+                        rawText = directPlugin.message,
+                        forceSpeak = true,
+                        userPrompt = promptForModel,
+                        isTimeResponse = directPlugin.toolUsed == "TIME"
+                    )
                 }
             } else {
                 val loadedChatModelId = container.localInferenceEngine.state.value.loadedChatModel?.id
@@ -1110,9 +1115,11 @@ class ChatViewModel(
                 } else {
                     ""
                 }
+                val liveClockBlock = buildLiveClockBlock(settings.languageCode)
                 val exportBlock = exportRequest?.systemInstruction.orEmpty()
                 val effectiveLocalSystemPrompt = buildString {
                     append(localSystemPrompt)
+                    append("\n\n").append(liveClockBlock)
                     if (webSearchContext.isNotBlank()) append("\n\n").append(webSearchContext)
                     if (exportBlock.isNotBlank()) append("\n\n").append(exportBlock)
                 }
@@ -1121,7 +1128,9 @@ class ChatViewModel(
                     is HybridRouteDecision.Unavailable -> {
                         val guidanceText = when {
                             isPluginServiceReq -> decision.reason
-                            decision.missingImageModel || effectiveWantsImageGen -> appStrings.noLocalImageModelMsg
+                            decision.missingImageModel || effectiveWantsImageGen ->
+                                if (decision.cloudConnectionFailed && decision.reason.isNotBlank()) decision.reason
+                                else appStrings.noLocalImageModelMsg
                             decision.needsAnyModels -> appStrings.assistantNeedsModelsMessage
                             decision.cloudConnectionFailed -> appStrings.cloudUnavailableMessage
                             else -> appStrings.cloudUnavailableMessage
@@ -1141,114 +1150,128 @@ class ChatViewModel(
                         }
                     }
                     is HybridRouteDecision.UseCloud -> {
-                        val (cloudTopicSummary, cloudHistory) = ConversationMemoryHelper.buildCloudHistory(session, history)
-                        val cloudSystemPrompt = CustomInstructionsHelper.composeSystemPrompt(
-                            baseSystemPrompt = baseSystemPrompt,
-                            settings = settings,
-                            sessionTopicSummary = cloudTopicSummary,
-                            pluginCapabilitiesBlock = ""
-                        )
-                        val effectiveCloudSystemPrompt = buildString {
-                            append(cloudSystemPrompt)
-                            if (webSearchContext.isNotBlank()) append("\n\n").append(webSearchContext)
-                            if (exportBlock.isNotBlank()) append("\n\n").append(exportBlock)
-                        }
+                        if (decision.intent == com.example.engine.PromptIntent.IMAGE_GENERATION) {
+                            modelLabel = runCloudImageGeneration(
+                                decision = decision,
+                                resolvedImagePrompt = resolvedImagePrompt,
+                                assistantMsg = assistantMsg,
+                                currentUi = currentUi,
+                                settings = settings,
+                                appStrings = appStrings,
+                                startMs = startMs,
+                                speakReply = speakReply
+                            )
+                        } else {
+                            val (cloudTopicSummary, cloudHistory) = ConversationMemoryHelper.buildCloudHistory(session, history)
+                            val cloudSystemPrompt = CustomInstructionsHelper.composeSystemPrompt(
+                                baseSystemPrompt = baseSystemPrompt,
+                                settings = settings,
+                                sessionTopicSummary = cloudTopicSummary,
+                                pluginCapabilitiesBlock = ""
+                            )
+                            val effectiveCloudSystemPrompt = buildString {
+                                append(cloudSystemPrompt)
+                                append("\n\n").append(liveClockBlock)
+                                if (webSearchContext.isNotBlank()) append("\n\n").append(webSearchContext)
+                                if (exportBlock.isNotBlank()) append("\n\n").append(exportBlock)
+                            }
 
-                        var cloudSucceeded = false
-                        for ((candidateProvider, candidateModelId) in decision.candidates) {
-                            val chosenProvider = candidateProvider.copy(selectedModel = candidateModelId)
-                            val candidateLabel = "${chosenProvider.displayName} • $candidateModelId"
-                            try {
-                                val cloudFlow = container.cloudInferenceService.streamChat(
-                                    provider = chosenProvider,
-                                    history = cloudHistory,
-                                    systemPrompt = effectiveCloudSystemPrompt,
-                                    attachedImageUri = imgUri,
-                                    settings = settings
-                                )
-                                val cloudReply = collectAndPersistStream(
-                                    tokenFlow = cloudFlow,
-                                    assistantMsg = assistantMsg.copy(modelLabel = candidateLabel),
-                                    startMs = startMs,
-                                    speakReply = speakReply && exportRequest == null,
-                                    allowPluginExecution = false,
-                                    userPromptForLog = promptForModel
-                                )
-                                modelLabel = candidateLabel
-                                if (exportRequest != null) {
-                                    attachGeneratedDocument(
-                                        exportRequest = exportRequest,
-                                        rawReply = cloudReply,
+                            var cloudSucceeded = false
+                            for ((candidateProvider, candidateModelId) in decision.candidates) {
+                                val chosenProvider = candidateProvider.copy(selectedModel = candidateModelId)
+                                val candidateLabel = "${chosenProvider.displayName} • $candidateModelId"
+                                try {
+                                    val cloudFlow = container.cloudInferenceService.streamChat(
+                                        provider = chosenProvider,
+                                        history = cloudHistory,
+                                        systemPrompt = effectiveCloudSystemPrompt,
+                                        attachedImageUri = imgUri,
+                                        settings = settings
+                                    )
+                                    val cloudReply = collectAndPersistStream(
+                                        tokenFlow = cloudFlow,
                                         assistantMsg = assistantMsg.copy(modelLabel = candidateLabel),
                                         startMs = startMs,
-                                        speakReply = speakReply
-                                    )
-                                }
-                                cloudSucceeded = true
-                                container.cloudProviderHealthTracker.recordSuccess(chosenProvider.id)
-                                container.cloudConnectivityMonitor.markReachable(chosenProvider.displayName)
-                                break
-                            } catch (ce: kotlinx.coroutines.CancellationException) {
-                                throw ce
-                            } catch (ex: Exception) {
-                                val msg = ex.message.orEmpty()
-                                val statusCode = CloudProviderHealthTracker.extractHttpStatus(msg)
-                                container.cloudProviderHealthTracker.recordFailure(
-                                    providerId = chosenProvider.id,
-                                    errorMessage = msg,
-                                    httpStatus = statusCode
-                                )
-                                val shouldReprobe = CloudProbeLogic.isConnectivityThrowable(ex) ||
-                                    CloudProbeLogic.shouldReprobeAfterCloudError(msg, statusCode)
-                                if (shouldReprobe) {
-                                    val stillOnline = container.cloudConnectivityMonitor.probe(
-                                        enabledProviders = currentUi.enabledCloudProviders,
-                                        force = true
-                                    )
-                                    if (!stillOnline) {
-                                        break
-                                    }
-                                }
-                            }
-                        }
-
-                        if (!cloudSucceeded) {
-                            val fallbackLocal = decision.fallbackLocalModel
-                            if (fallbackLocal != null) {
-                                modelLabel = fallbackLocal.name
-                                chatDao.upsertMessage(assistantMsg.copy(modelLabel = modelLabel))
-                                try {
-                                    val fallbackReply = executeLocalModelInference(
-                                        model = fallbackLocal,
-                                        session = session,
-                                        prompt = promptForModel,
-                                        imgUri = imgUri,
-                                        systemPrompt = effectiveLocalSystemPrompt,
-                                        history = history,
-                                        assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
-                                        settings = settings,
-                                        startMs = startMs,
                                         speakReply = speakReply && exportRequest == null,
-                                        allowPluginExecution = isPluginServiceReq
+                                        allowPluginExecution = false,
+                                        userPromptForLog = promptForModel
                                     )
+                                    modelLabel = candidateLabel
                                     if (exportRequest != null) {
                                         attachGeneratedDocument(
                                             exportRequest = exportRequest,
-                                            rawReply = fallbackReply,
-                                            assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
+                                            rawReply = cloudReply,
+                                            assistantMsg = assistantMsg.copy(modelLabel = candidateLabel),
                                             startMs = startMs,
                                             speakReply = speakReply
                                         )
                                     }
+                                    cloudSucceeded = true
+                                    container.cloudProviderHealthTracker.recordSuccess(chosenProvider.id)
+                                    container.cloudConnectivityMonitor.markReachable(chosenProvider.displayName)
+                                    break
                                 } catch (ce: kotlinx.coroutines.CancellationException) {
                                     throw ce
-                                } catch (_: Exception) {
+                                } catch (ex: Exception) {
+                                    val msg = ex.message.orEmpty()
+                                    val statusCode = CloudProviderHealthTracker.extractHttpStatus(msg)
+                                    container.cloudProviderHealthTracker.recordFailure(
+                                        providerId = chosenProvider.id,
+                                        errorMessage = msg,
+                                        httpStatus = statusCode
+                                    )
+                                    val shouldReprobe = CloudProbeLogic.isConnectivityThrowable(ex) ||
+                                        CloudProbeLogic.shouldReprobeAfterCloudError(msg, statusCode)
+                                    if (shouldReprobe) {
+                                        val stillOnline = container.cloudConnectivityMonitor.probe(
+                                            enabledProviders = currentUi.enabledCloudProviders,
+                                            force = true
+                                        )
+                                        if (!stillOnline) {
+                                            break
+                                        }
+                                    }
+                                }
+                            }
+
+                            if (!cloudSucceeded) {
+                                val fallbackLocal = decision.fallbackLocalModel
+                                if (fallbackLocal != null) {
+                                    modelLabel = fallbackLocal.name
+                                    chatDao.upsertMessage(assistantMsg.copy(modelLabel = modelLabel))
+                                    try {
+                                        val fallbackReply = executeLocalModelInference(
+                                            model = fallbackLocal,
+                                            session = session,
+                                            prompt = promptForModel,
+                                            imgUri = imgUri,
+                                            systemPrompt = effectiveLocalSystemPrompt,
+                                            history = history,
+                                            assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
+                                            settings = settings,
+                                            startMs = startMs,
+                                            speakReply = speakReply && exportRequest == null,
+                                            allowPluginExecution = isPluginServiceReq
+                                        )
+                                        if (exportRequest != null) {
+                                            attachGeneratedDocument(
+                                                exportRequest = exportRequest,
+                                                rawReply = fallbackReply,
+                                                assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
+                                                startMs = startMs,
+                                                speakReply = speakReply
+                                            )
+                                        }
+                                    } catch (ce: kotlinx.coroutines.CancellationException) {
+                                        throw ce
+                                    } catch (_: Exception) {
+                                        saveCloudUnavailableResponse(assistantMsg, settings, appStrings.cloudUnavailableMessage, startMs, speakReply)
+                                        modelLabel = settings.agentName
+                                    }
+                                } else {
                                     saveCloudUnavailableResponse(assistantMsg, settings, appStrings.cloudUnavailableMessage, startMs, speakReply)
                                     modelLabel = settings.agentName
                                 }
-                            } else {
-                                saveCloudUnavailableResponse(assistantMsg, settings, appStrings.cloudUnavailableMessage, startMs, speakReply)
-                                modelLabel = settings.agentName
                             }
                         }
                     }
@@ -2087,6 +2110,89 @@ class ChatViewModel(
         }
     }
 
+    private suspend fun runCloudImageGeneration(
+        decision: HybridRouteDecision.UseCloud,
+        resolvedImagePrompt: String,
+        assistantMsg: ChatMessageEntity,
+        currentUi: ChatUiState,
+        settings: AppSettings,
+        appStrings: com.example.ui.i18n.AppStrings,
+        startMs: Long,
+        speakReply: Boolean
+    ): String {
+        var lastCloudImageError: String? = null
+        for ((candidateProvider, candidateModelId) in decision.candidates) {
+            val chosenProvider = candidateProvider.copy(selectedModel = candidateModelId)
+            try {
+                setAssistantActivity(
+                    kind = AssistantActivityKind.PAINTING_IMAGE,
+                    label = "Generando imagen",
+                    detail = chosenProvider.displayName
+                )
+                chatDao.upsertMessage(
+                    assistantMsg.copy(
+                        content = "Generando imagen en la nube con **${chosenProvider.displayName}** para: **$resolvedImagePrompt**...",
+                        modelLabel = chosenProvider.displayName
+                    )
+                )
+                val (imagePath, usedModel) = container.cloudInferenceService
+                    .generateImage(chosenProvider, resolvedImagePrompt)
+                    .getOrThrow()
+                val usedLabel = "${chosenProvider.displayName} • $usedModel"
+                val finalText = "Imagen generada para: **$resolvedImagePrompt**"
+                chatDao.upsertMessage(
+                    assistantMsg.copy(
+                        content = finalText,
+                        generatedImagePath = imagePath,
+                        modelLabel = usedLabel,
+                        latencyMs = System.currentTimeMillis() - startMs
+                    )
+                )
+                if (speakReply) {
+                    container.agentManager.speakAssistantReply(
+                        rawText = if (settings.languageCode.lowercase().startsWith("es")) "Imagen lista." else "Image ready.",
+                        forceSpeak = true
+                    )
+                }
+                container.cloudProviderHealthTracker.recordSuccess(chosenProvider.id)
+                container.cloudConnectivityMonitor.markReachable(chosenProvider.displayName)
+                return usedLabel
+            } catch (ce: kotlinx.coroutines.CancellationException) {
+                throw ce
+            } catch (ex: Exception) {
+                val msg = ex.message.orEmpty()
+                val statusCode = CloudProviderHealthTracker.extractHttpStatus(msg)
+                lastCloudImageError = "${chosenProvider.displayName}: ${msg.take(180)}"
+                if (statusCode == 401 || statusCode == 429 || CloudProbeLogic.isConnectivityThrowable(ex)) {
+                    container.cloudProviderHealthTracker.recordFailure(
+                        providerId = chosenProvider.id,
+                        errorMessage = msg,
+                        httpStatus = statusCode
+                    )
+                }
+                val shouldReprobe = CloudProbeLogic.isConnectivityThrowable(ex) ||
+                    CloudProbeLogic.shouldReprobeAfterCloudError(msg, statusCode)
+                if (shouldReprobe) {
+                    val stillOnline = container.cloudConnectivityMonitor.probe(
+                        enabledProviders = currentUi.enabledCloudProviders,
+                        force = true
+                    )
+                    if (!stillOnline) {
+                        break
+                    }
+                }
+            }
+        }
+
+        val errMsg = if (!lastCloudImageError.isNullOrBlank()) {
+            "No se pudo generar la imagen en la nube ($lastCloudImageError). Verifica que tu API key tenga permisos y saldo para generación de imágenes."
+        } else {
+            appStrings.noLocalImageModelMsg
+        }
+        saveCloudUnavailableResponse(assistantMsg, settings, errMsg, startMs, speakReply)
+        return settings.agentName
+    }
+
     private suspend fun saveCloudUnavailableResponse(
         assistantMsg: ChatMessageEntity,
         settings: AppSettings,
@@ -2197,7 +2303,11 @@ class ChatViewModel(
             )
         )
         if (speakReply) {
-            container.agentManager.speakAssistantReply(finalContent, forceSpeak = true)
+            container.agentManager.speakAssistantReply(
+                rawText = finalContent,
+                forceSpeak = true,
+                userPrompt = userPromptForLog
+            )
         }
         return finalContent
     }
@@ -2344,6 +2454,22 @@ class ChatViewModel(
                 _localUi.update { it.copy(statusNotice = result.message) }
             }
         }
+    }
+
+    private fun buildLiveClockBlock(languageCode: String): String {
+        val now = Date()
+        val isEs = languageCode.lowercase().startsWith("es")
+        val locale = if (isEs) Locale("es", "ES") else Locale.getDefault()
+        val timeFmt = SimpleDateFormat("HH:mm", locale)
+        val dateFmt = if (isEs) {
+            SimpleDateFormat("EEEE, d 'de' MMMM 'de' yyyy", locale)
+        } else {
+            SimpleDateFormat("EEEE, MMM d, yyyy", locale)
+        }
+        val zoneId = java.util.TimeZone.getDefault().id
+        return "[CURRENT DEVICE DATE & TIME]\n" +
+            "Local device clock right now: ${timeFmt.format(now)}, ${dateFmt.format(now)} ($zoneId).\n" +
+            "If the user asks for the current time, date, or day of the week, answer directly with this exact clock value. Do NOT claim you lack a clock or cannot check the time."
     }
 
     class Factory(

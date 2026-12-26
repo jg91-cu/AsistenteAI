@@ -257,7 +257,7 @@ data class AppStrings(
     val cloudUnavailableMessage: String = "I can't help you right now because I couldn't connect to the cloud models.",
     val modelInMemoryBadge: String = "In memory",
     val modelInstalledBadge: String = "Ready",
-    val noLocalImageModelMsg: String = "To generate images, download a local Image model in Models."
+    val noLocalImageModelMsg: String = "To generate images, connect a compatible cloud AI (OpenAI or Google Gemini) in Models."
 ) {
     private val isSpanish: Boolean
         get() = superPermissionsPluginTitle == "Super Permisos"
@@ -390,7 +390,7 @@ private val englishStrings = AppStrings(
     cloudUnavailableMessage = "I can't help you right now because I couldn't connect to the cloud models.",
     modelInMemoryBadge = "In memory",
     modelInstalledBadge = "Ready",
-    noLocalImageModelMsg = "To generate images, download a local Image model in Models.",
+    noLocalImageModelMsg = "To generate images, connect a compatible cloud AI (OpenAI or Google Gemini) in Models.",
     builtInWorkflows = mapOf(
         "wf_doc_summary" to LocalizedWorkflowStrings(
             title = "Document Brief",
@@ -676,7 +676,7 @@ private val spanishStrings = AppStrings(
     cloudUnavailableMessage = "En este momento no puedo ayudarte porque no he podido conectar con los modelos en la nube.",
     modelInMemoryBadge = "En memoria",
     modelInstalledBadge = "Listo",
-    noLocalImageModelMsg = "Para generar imágenes debes descargar un modelo local de Imagen en Modelos.",
+    noLocalImageModelMsg = "Para generar imágenes necesitas conexión y una IA en la nube compatible (OpenAI o Google Gemini) configurada en Modelos.",
     builtInWorkflows = mapOf(
         "wf_doc_summary" to LocalizedWorkflowStrings(
             title = "Resumen de Documento",

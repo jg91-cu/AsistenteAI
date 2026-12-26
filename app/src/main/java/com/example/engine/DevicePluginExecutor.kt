@@ -234,7 +234,7 @@ When using a tool tag, keep your surrounding reply brief; the system executes th
             norm.contains("que aplicaciones") || norm.contains("lista de aplicaciones") ||
             Regex("""^(?:abre|abrir|ejecuta|ejecutar|inicia|iniciar|lanza|open|launch|start) (?:la app |la aplicacion |the app )?.+""").containsMatchIn(norm) ||
             Regex("""(?:busca|buscar|encuentra|localiza|find|search|locate).*\b(?:archivo|archivos|fichero|documento|pdf|file|files|contacto|contact)\b""").containsMatchIn(norm) ||
-            norm.contains("que hora es") || norm.contains("hora actual") || norm.contains("what time is it") ||
+            isTimeOrDateQuery(norm) ||
             norm.contains("clima") || norm.contains("pronostico") || norm.contains("weather") || norm.contains("forecast") ||
             ((norm.contains("wifi") || norm.contains("datos moviles") || norm.contains("mobile data")) &&
                 (norm.contains("enciende") || norm.contains("apaga") || norm.contains("activa") || norm.contains("desactiva") ||
@@ -301,13 +301,19 @@ When using a tool tag, keep your surrounding reply brief; the system executes th
         rawPrompt: String,
         settings: AppSettings
     ): PluginExecutionResult {
-        if (!settings.agentEnabled || !settings.superPermissionsPluginEnabled) {
-            return PluginExecutionResult(handled = false, message = "")
-        }
         val trimmed = rawPrompt.trim()
         if (trimmed.isBlank()) return PluginExecutionResult(handled = false, message = "")
         val norm = normalize(trimmed)
         val isEs = settings.languageCode.lowercase().startsWith("es")
+
+        // Reading the device clock requires zero special permissions, so answer directly even if plugins are toggled off.
+        if (isTimeOrDateQuery(norm)) {
+            return getDeviceTime(settings.languageCode)
+        }
+
+        if (!settings.agentEnabled || !settings.superPermissionsPluginEnabled) {
+            return PluginExecutionResult(handled = false, message = "")
+        }
 
         // 0. Follow-up replies for pending YouTube prompt or local media list selection
         if (isPendingStateActive()) {
@@ -352,10 +358,8 @@ When using a tool tag, keep your surrounding reply brief; the system executes th
             null -> Unit
         }
 
-        // 2. Current time / date
-        val asksTime = norm.matches(Regex("""^(que|qué|dime la|cual es la)?\s*(hora es|hora actual|hora y fecha|fecha de hoy|what time is it|current time|what date is it|tell me the time).*""")) ||
-            norm == "la hora" || norm == "hora" || norm == "time"
-        if (asksTime) {
+        // 2. Current time / date (handled above without permission gate)
+        if (isTimeOrDateQuery(norm)) {
             return getDeviceTime(settings.languageCode)
         }
 
@@ -1373,6 +1377,56 @@ When using a tool tag, keep your surrounding reply brief; the system executes th
             else "Files found for \"$query\":\n$lines"
         }
         PluginExecutionResult(handled = true, message = msg, toolUsed = "FIND_FILE")
+    }
+
+    internal fun isTimeOrDateQuery(norm: String): Boolean {
+        if (norm.isBlank() || norm.length > 68) return false
+        val exact = setOf("hora", "la hora", "time", "the time", "fecha", "la fecha", "fecha hoy", "today", "hoy")
+        if (norm in exact) return true
+        // Exclude future event questions ("a que hora es el partido", "a que hora abre")
+        if (norm.contains("a que hora") || norm.contains("what time does") || norm.contains("what time is the")) {
+            return false
+        }
+        // If user explicitly asked about another city/country ("en madrid", "in tokyo"), let cloud/web answer
+        if (!norm.contains("en que fecha") && !norm.contains("en que dia") &&
+            com.example.agent.SpeechTextNormalizer.hasExternalPlaceQualifier(norm)
+        ) {
+            return false
+        }
+        val phrases = listOf(
+            "que hora es",
+            "que hora son",
+            "que hora tienes",
+            "que hora tenemos",
+            "que hora marca",
+            "dime la hora",
+            "me dices la hora",
+            "sabes la hora",
+            "tienes la hora",
+            "hora actual",
+            "hora del celular",
+            "hora del telefono",
+            "hora y fecha",
+            "que dia es hoy",
+            "que dia es",
+            "que fecha es hoy",
+            "que fecha es",
+            "en que fecha estamos",
+            "en que dia estamos",
+            "fecha de hoy",
+            "fecha actual",
+            "cual es la fecha",
+            "cual es la hora",
+            "what time is it",
+            "current time",
+            "tell me the time",
+            "what date is it",
+            "what day is today",
+            "what day is it",
+            "today's date",
+            "current date"
+        )
+        return phrases.any { it in norm }
     }
 
     private fun getDeviceTime(languageCode: String): PluginExecutionResult {

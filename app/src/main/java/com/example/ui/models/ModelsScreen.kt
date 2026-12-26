@@ -107,6 +107,7 @@ import com.example.engine.DeviceAdvisor
 import com.example.engine.DeviceHardwareProfile
 import com.example.engine.DownloadProgressState
 import com.example.engine.ModelCompatibilityTier
+import kotlinx.coroutines.delay
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -1069,6 +1070,18 @@ private fun CloudProviderCard(
     val now = System.currentTimeMillis()
     val isPrimaryPaused = poolConfig.primaryExhaustedUntilMs > now
     val backupCount = poolConfig.backupKeys.size
+    val isSuccessTestStatus = testStatus != null && !testStatus.startsWith("Error")
+    var showVerifiedLabel by remember(provider.id) { mutableStateOf(false) }
+
+    LaunchedEffect(testStatus, provider.lastTestedOk) {
+        if (isSuccessTestStatus && provider.lastTestedOk == true) {
+            showVerifiedLabel = true
+            delay(3000L)
+            showVerifiedLabel = false
+        } else {
+            showVerifiedLabel = false
+        }
+    }
 
     Card(
         shape = RoundedCornerShape(18.dp),
@@ -1097,27 +1110,36 @@ private fun CloudProviderCard(
                     ) {
                         Text(provider.displayName, style = MaterialTheme.typography.titleMedium)
                         if (provider.lastTestedOk == true && canEnable) {
-                            Surface(
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                shape = RoundedCornerShape(6.dp)
-                            ) {
-                                Row(
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp),
-                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                            if (showVerifiedLabel) {
+                                Surface(
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                    shape = RoundedCornerShape(6.dp)
                                 ) {
-                                    Icon(
-                                        Icons.Rounded.Verified,
-                                        contentDescription = strings.hybridTestedBadge,
-                                        modifier = Modifier.size(12.dp),
-                                        tint = MaterialTheme.colorScheme.secondary
-                                    )
-                                    Text(
-                                        text = strings.hybridTestedBadge,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer
-                                    )
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp),
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Icon(
+                                            Icons.Rounded.Verified,
+                                            contentDescription = strings.hybridTestedBadge,
+                                            modifier = Modifier.size(14.dp),
+                                            tint = MaterialTheme.colorScheme.secondary
+                                        )
+                                        Text(
+                                            text = strings.hybridTestedBadge,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                                        )
+                                    }
                                 }
+                            } else {
+                                Icon(
+                                    Icons.Rounded.Verified,
+                                    contentDescription = strings.hybridTestedBadge,
+                                    modifier = Modifier.size(16.dp),
+                                    tint = MaterialTheme.colorScheme.secondary
+                                )
                             }
                         }
                     }
@@ -1185,7 +1207,7 @@ private fun CloudProviderCard(
                     modifier = Modifier.testTag("provider_switch_${provider.id}")
                 )
             }
-            if (testStatus != null) {
+            if (testStatus != null && (!isSuccessTestStatus || showVerifiedLabel)) {
                 Text(
                     text = testStatus,
                     style = MaterialTheme.typography.labelSmall,
