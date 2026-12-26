@@ -8,6 +8,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -212,5 +213,34 @@ class CloudProxyHelperTest {
         assertEquals("https://api.moonshot.cn/v1/models?foo=bar", swapped.url.toString())
         assertEquals("GET", swapped.method)
         assertEquals("Bearer sk-kimi-test", swapped.header("Authorization"))
+    }
+
+    @Test
+    fun pollinationsAndWorkerImage_areAllowedAndSignedCorrectly() {
+        assertTrue(CloudProxyHelper.isAllowedHost("https://image.pollinations.ai/prompt/cat"))
+        assertFalse(
+            CloudProxyHelper.shouldAutoUseProxy(
+                targetUrl = "https://image.pollinations.ai/prompt/cat",
+                workerUrl = "https://proxy.example.workers.dev",
+                appSecret = "secret123"
+            )
+        )
+
+        val body = """{"prompt":"gato"}""".toRequestBody("application/json; charset=utf-8".toMediaType())
+        val signed = CloudProxyHelper.buildSignedWorkerPostRequest(
+            path = "/image",
+            body = body,
+            workerUrl = "https://proxy.example.workers.dev/",
+            appSecret = "secret123",
+            nowEpochSec = 1_750_000_000L
+        )
+        assertNotNull(signed)
+        assertEquals("https://proxy.example.workers.dev/image", signed!!.url.toString())
+        assertEquals("/image", signed.header(CloudProxyHelper.HEADER_TARGET))
+        assertEquals("1750000000", signed.header(CloudProxyHelper.HEADER_TIMESTAMP))
+        assertEquals(
+            CloudProxyHelper.computeSignature("secret123", 1_750_000_000L, "POST", "/image"),
+            signed.header(CloudProxyHelper.HEADER_SIGNATURE)
+        )
     }
 }

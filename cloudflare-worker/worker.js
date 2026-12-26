@@ -22,6 +22,7 @@ const DEFAULT_ALLOWED_HOSTS = new Set([
   "api.cerebras.ai",
   "api.siliconflow.cn",
   "api.siliconflow.com",
+  "image.pollinations.ai",
 ]);
 
 const ALLOWED_METHODS = new Set(["GET", "POST"]);
@@ -52,6 +53,11 @@ export default {
     const secret = (env.PROXY_APP_SECRET || "").trim();
     if (!secret) {
       return jsonResponse({ error: "PROXY_APP_SECRET no está configurado en el Worker." }, 500);
+    }
+
+    // Generación gratuita de imágenes con Cloudflare Workers AI (requiere binding opcional `AI`).
+    if (request.method === "POST" && reqUrl.pathname === "/image") {
+      return handleWorkersAiImage(request, env, secret);
     }
 
     const targetRaw = (request.headers.get("X-Proxy-Target") || "").trim();
@@ -181,4 +187,60 @@ function jsonResponse(data, status) {
       "x-proxy-server-time": String(Math.floor(Date.now() / 1000)),
     },
   });
+}
+
+async function handleWorkersAiImage(request, env, secret) {
+  const timestampRaw = (request.headers.get("X-Proxy-Timestamp") || "").trim();
+  const signatureHex = (request.headers.get("X-Proxy-Signature") || "").trim().toLowerCase();
+  if (!timestampRaw || !signatureHex) {
+    return jsonResponse({ error: "Faltan cabeceras de autorización del proxy." }, 401);
+  }
+  const timestampSec = Number(timestampRaw);
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (!Number.isInteger(timestampSec) || Math.abs(nowSec - timestampSec) > MAX_CLOCK_SKEW_SECONDS) {
+    return jsonResponse({
+      error: "Marca de tiempo inválida o expirada. Verifica la hora del teléfono.",
+      serverTimeSec: nowSec,
+    }, 401);
+  }
+  const expectedHex = await computeHmacSha256Hex(secret, `${timestampRaw}:POST:/image`);
+  if (!timingSafeEqualHex(signatureHex, expectedHex)) {
+    return jsonResponse({ error: "Firma del proxy inválida." }, 401);
+  }
+  if (!env.AI || typeof env.AI.run !== "function") {
+    return jsonResponse({ error: "Binding AI no configurado en el Worker." }, 501);
+  }
+
+  let prompt = "";
+  try {
+    const body = await request.json();
+    prompt = String(body?.prompt || "").trim();
+  } catch {
+    return jsonResponse({ error: "JSON inválido." }, 400);
+  }
+  if (!prompt) {
+    return jsonResponse({ error: "Falta el prompt de la imagen." }, 400);
+  }
+
+  try {
+    const result = await env.AI.run("@cf/black-forest-labs/flux-1-schnell", {
+      prompt: prompt.slice(0, 1200),
+      num_steps: 4,
+    });
+    const b64 = result?.image;
+    if (!b64 || typeof b64 !== "string") {
+      return jsonResponse({ error: "Workers AI no devolvió imagen." }, 502);
+    }
+    const binary = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    return new Response(binary, {
+      status: 200,
+      headers: {
+        "content-type": "image/jpeg",
+        "cache-control": "no-store",
+        "x-proxy-server-time": String(Math.floor(Date.now() / 1000)),
+      },
+    });
+  } catch (_) {
+    return jsonResponse({ error: "Error ejecutando Workers AI para generar la imagen." }, 502);
+  }
 }

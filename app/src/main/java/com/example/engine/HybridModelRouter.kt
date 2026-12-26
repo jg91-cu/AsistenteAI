@@ -143,27 +143,28 @@ object HybridModelRouter {
             }
         }
 
-        // Image generation runs exclusively on compatible Cloud AI providers (OpenAI / Google Gemini).
+        // Image generation uses free cloud AI first (Cloudflare Workers AI / Pollinations.ai),
+        // with configured Google Gemini / OpenAI as optional fallbacks when online.
         if (intent == PromptIntent.IMAGE_GENERATION) {
-            val imageCapableReachable = reachableCloudProviders.filter { supportsCloudImageGeneration(it) }
-            val imageCandidates = rankCloudModels(intent, imageCapableReachable, pausedProviderIds)
-            if (imageCandidates.isNotEmpty()) {
-                return HybridRouteDecision.UseCloud(
-                    candidates = imageCandidates,
-                    intent = intent,
-                    fallbackLocalModel = null
+            if (!hasInternet) {
+                return HybridRouteDecision.Unavailable(
+                    reason = "Sin conexión para generar imágenes en la nube.",
+                    cloudConnectionFailed = true,
+                    needsAnyModels = false,
+                    missingImageModel = true
                 )
             }
-            val hasAnyImageCloud = enabledCloudProviders.any { supportsCloudImageGeneration(it) }
-            return HybridRouteDecision.Unavailable(
-                reason = if (hasAnyImageCloud && !hasInternet) {
-                    "Sin conexión para generar imágenes en la nube."
-                } else {
-                    "Para generar imágenes necesitas conexión y una IA en la nube compatible (OpenAI o Google Gemini) configurada en Modelos."
-                },
-                cloudConnectionFailed = hasAnyImageCloud && !hasInternet,
-                needsAnyModels = !hasAnyImageCloud,
-                missingImageModel = true
+            val freeCandidate = freeImageProvider() to "free-auto"
+            val imageCapableReachable = reachableCloudProviders.filter { supportsCloudImageGeneration(it) }
+            val extraCandidates = rankCloudModels(intent, imageCapableReachable, pausedProviderIds)
+            val orderedCandidates = buildList {
+                add(freeCandidate)
+                addAll(extraCandidates)
+            }
+            return HybridRouteDecision.UseCloud(
+                candidates = orderedCandidates,
+                intent = intent,
+                fallbackLocalModel = null
             )
         }
 
@@ -384,6 +385,20 @@ object HybridModelRouter {
             sorted
         }
     }
+
+    const val FREE_IMAGE_PROVIDER_ID = "free_cloud_image"
+
+    fun freeImageProvider(): CloudProviderEntity = CloudProviderEntity(
+        id = FREE_IMAGE_PROVIDER_ID,
+        type = CloudProviderType.CUSTOM.name,
+        displayName = "IA Gratis (Nube)",
+        baseUrl = "https://image.pollinations.ai",
+        selectedModel = "free-auto",
+        availableModelsCsv = "free-auto",
+        isEnabled = true,
+        isConfigured = true,
+        lastTestedOk = true
+    )
 
     fun supportsCloudImageGeneration(provider: CloudProviderEntity): Boolean {
         val type = runCatching { CloudProviderType.valueOf(provider.type) }

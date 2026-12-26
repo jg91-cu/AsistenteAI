@@ -653,7 +653,10 @@ class CloudInferenceService(
             val poolConfig = keyPoolStore.getConfig(provider.id)
             val candidateKeys = CloudKeyRotationHelper.buildOrderedKeys(provider.apiKey, poolConfig, now)
             if (candidateKeys.isEmpty()) {
-                error("Se requiere una API key válida de ${provider.displayName} para generar imágenes.")
+                if (CloudKeyRotationHelper.hasAnyConfiguredKey(provider.apiKey, poolConfig)) {
+                    error("La API key de ${provider.displayName} alcanzó temporalmente su límite gratuito o cuota diaria.")
+                }
+                error("No hay una API key configurada para ${provider.displayName}.")
             }
 
             val knownModels = (provider.availableModelsCsv.split(',') + listOf(provider.selectedModel))
@@ -761,7 +764,7 @@ class CloudInferenceService(
         prompt: String,
         knownModels: List<String>
     ): Result<Pair<String, String>> = runCatching {
-        val cleanBase = provider.baseUrl.trimEnd('/')
+        val cleanBase = provider.baseUrl.trimEnd('/').removeSuffix("/openai").trimEnd('/')
         val discoveredImageModels = knownModels.filter { m ->
             val l = m.lowercase()
             "image" in l && "imagen" !in l
@@ -847,6 +850,144 @@ class CloudInferenceService(
             }
         }
         throw (lastError ?: IllegalStateException("Ningún modelo de imagen de Google Gemini respondió."))
+    }
+
+    /**
+     * Generates an image using genuinely free cloud endpoints without requiring a paid API key:
+     * 1. Cloudflare Workers AI (`POST /image` on the configured Worker, free 10k neurons/day, optional `AI` binding).
+     * 2. Pollinations.ai (`https://image.pollinations.ai/prompt/...`, free, no API key required).
+     */
+    suspend fun generateFreeImage(
+        prompt: String
+    ): Result<Pair<String, String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val cleanPrompt = prompt.trim().take(1200)
+            if (cleanPrompt.isEmpty()) {
+                error("Describe la imagen que quieres generar.")
+            }
+
+            // 1) Try Cloudflare Workers AI if the shared Worker is configured.
+            if (CloudProxyHelper.isConfigured()) {
+                val workerResult = generateWorkersAiImage(cleanPrompt)
+                if (workerResult.isSuccess) {
+                    return@runCatching workerResult.getOrThrow()
+                }
+            }
+
+            // 2) Fallback to Pollinations.ai (100% free, no API key required).
+            generatePollinationsImage(cleanPrompt).getOrThrow()
+        }
+    }
+
+    private fun generateWorkersAiImage(prompt: String): Result<Pair<String, String>> = runCatching {
+        val bodyJson = buildJsonObject {
+            put("prompt", prompt)
+        }.toString()
+        val req = CloudProxyHelper.buildSignedWorkerPostRequest(
+            path = "/image",
+            body = bodyJson.toRequestBody(jsonMediaType)
+        ) ?: error("Worker no configurado.")
+
+        val firstResp = okHttpClient.newCall(req).execute()
+        CloudProxyHelper.calibrateClockFromResponse(
+            dateHeader = firstResp.header("Date"),
+            serverTimeHeader = firstResp.header("X-Proxy-Server-Time")
+        )
+
+        var activeResp = firstResp
+        if (firstResp.code == 401) {
+            val errBody = firstResp.body?.string().orEmpty()
+            if (CloudProxyHelper.isExpiredTimestampError(401, errBody) &&
+                CloudProxyHelper.calibrateClockFromResponse(
+                    dateHeader = firstResp.header("Date"),
+                    serverTimeHeader = firstResp.header("X-Proxy-Server-Time"),
+                    responseBody = errBody
+                )
+            ) {
+                firstResp.close()
+                val reSigned = CloudProxyHelper.buildSignedWorkerPostRequest(
+                    path = "/image",
+                    body = bodyJson.toRequestBody(jsonMediaType)
+                ) ?: error("Worker no configurado.")
+                activeResp = okHttpClient.newCall(reSigned).execute()
+            } else {
+                firstResp.close()
+                error("HTTP 401: $errBody")
+            }
+        }
+
+        activeResp.use { resp ->
+            if (!resp.isSuccessful) {
+                error("HTTP ${resp.code}: ${resp.message}")
+            }
+            val bytes = resp.body?.bytes() ?: ByteArray(0)
+            val ext = detectImageExtension(bytes, resp.header("Content-Type"))
+                ?: error("Workers AI no devolvió una imagen válida.")
+            saveCloudImageBytes(bytes, ext) to "Cloudflare AI (FLUX gratis)"
+        }
+    }
+
+    private fun generatePollinationsImage(prompt: String): Result<Pair<String, String>> = runCatching {
+        val encodedPrompt = java.net.URLEncoder.encode(prompt, Charsets.UTF_8.name())
+            .replace("+", "%20")
+        val seed = (System.currentTimeMillis() % 1_000_000L).toInt().coerceAtLeast(1)
+        val url = "https://image.pollinations.ai/prompt/$encodedPrompt?width=768&height=768&seed=$seed&nologo=true"
+        val req = Request.Builder()
+            .url(url)
+            .addHeader("Accept", "image/*")
+            .get()
+            .build()
+
+        val callResult = executeWithAutoProxy(req)
+        callResult.response.use { resp ->
+            if (!resp.isSuccessful) {
+                val raw = callResult.prefetchedErrorBody ?: resp.body?.string().orEmpty()
+                if (resp.code == 402 || resp.code == 429) {
+                    error("HTTP ${resp.code}: El servicio gratuito de imágenes alcanzó el límite temporal (espera unos 45 segundos e inténtalo de nuevo).")
+                }
+                if (resp.code == 503 || resp.code == 502 || resp.code == 504) {
+                    error("HTTP ${resp.code}: El servicio gratuito de imágenes está saturado temporalmente.")
+                }
+                error("HTTP ${resp.code}: ${raw.take(180).ifBlank { resp.message }}")
+            }
+            val bytes = resp.body?.bytes() ?: ByteArray(0)
+            val ext = detectImageExtension(bytes, resp.header("Content-Type"))
+                ?: error("El servicio gratuito no devolvió una imagen válida.")
+            saveCloudImageBytes(bytes, ext) to "Pollinations.ai (Gratis)"
+        }
+    }
+
+    private fun detectImageExtension(bytes: ByteArray, contentType: String?): String? {
+        if (bytes.size < 16) return null
+        // PNG: 89 50 4E 47
+        if (bytes[0] == 0x89.toByte() && bytes[1] == 0x50.toByte() && bytes[2] == 0x4E.toByte() && bytes[3] == 0x47.toByte()) {
+            return "png"
+        }
+        // JPEG: FF D8 FF
+        if (bytes[0] == 0xFF.toByte() && bytes[1] == 0xD8.toByte() && bytes[2] == 0xFF.toByte()) {
+            return "jpg"
+        }
+        // WebP: RIFF....WEBP
+        if (bytes[0] == 'R'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() && bytes[3] == 'F'.code.toByte() &&
+            bytes[8] == 'W'.code.toByte() && bytes[9] == 'E'.code.toByte() &&
+            bytes[10] == 'B'.code.toByte() && bytes[11] == 'P'.code.toByte()
+        ) {
+            return "webp"
+        }
+        // GIF: GIF8
+        if (bytes[0] == 'G'.code.toByte() && bytes[1] == 'I'.code.toByte() &&
+            bytes[2] == 'F'.code.toByte() && bytes[3] == '8'.code.toByte()
+        ) {
+            return "gif"
+        }
+        val mime = contentType?.lowercase().orEmpty()
+        return when {
+            "image/png" in mime -> "png"
+            "image/jpeg" in mime || "image/jpg" in mime -> "jpg"
+            "image/webp" in mime -> "webp"
+            else -> null
+        }
     }
 
     private fun downloadImageBytes(url: String): ByteArray? = runCatching {

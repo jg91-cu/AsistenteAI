@@ -2120,25 +2120,37 @@ class ChatViewModel(
         startMs: Long,
         speakReply: Boolean
     ): String {
+        var lastFreeImageError: String? = null
         var lastCloudImageError: String? = null
         for ((candidateProvider, candidateModelId) in decision.candidates) {
+            val isFreeEngine = candidateProvider.id == HybridModelRouter.FREE_IMAGE_PROVIDER_ID
             val chosenProvider = candidateProvider.copy(selectedModel = candidateModelId)
             try {
                 setAssistantActivity(
                     kind = AssistantActivityKind.PAINTING_IMAGE,
                     label = "Generando imagen",
-                    detail = chosenProvider.displayName
+                    detail = if (isFreeEngine) "IA gratis en la nube" else chosenProvider.displayName
                 )
                 chatDao.upsertMessage(
                     assistantMsg.copy(
-                        content = "Generando imagen en la nube con **${chosenProvider.displayName}** para: **$resolvedImagePrompt**...",
-                        modelLabel = chosenProvider.displayName
+                        content = if (isFreeEngine) {
+                            "Generando imagen gratis en la nube para: **$resolvedImagePrompt**..."
+                        } else {
+                            "Generando imagen en la nube con **${chosenProvider.displayName}** para: **$resolvedImagePrompt**..."
+                        },
+                        modelLabel = if (isFreeEngine) "IA Gratis (Nube)" else chosenProvider.displayName
                     )
                 )
-                val (imagePath, usedModel) = container.cloudInferenceService
-                    .generateImage(chosenProvider, resolvedImagePrompt)
-                    .getOrThrow()
-                val usedLabel = "${chosenProvider.displayName} • $usedModel"
+                val (imagePath, usedModel) = if (isFreeEngine) {
+                    container.cloudInferenceService
+                        .generateFreeImage(resolvedImagePrompt)
+                        .getOrThrow()
+                } else {
+                    container.cloudInferenceService
+                        .generateImage(chosenProvider, resolvedImagePrompt)
+                        .getOrThrow()
+                }
+                val usedLabel = if (isFreeEngine) usedModel else "${chosenProvider.displayName} • $usedModel"
                 val finalText = "Imagen generada para: **$resolvedImagePrompt**"
                 chatDao.upsertMessage(
                     assistantMsg.copy(
@@ -2154,24 +2166,30 @@ class ChatViewModel(
                         forceSpeak = true
                     )
                 }
-                container.cloudProviderHealthTracker.recordSuccess(chosenProvider.id)
-                container.cloudConnectivityMonitor.markReachable(chosenProvider.displayName)
+                if (!isFreeEngine) {
+                    container.cloudProviderHealthTracker.recordSuccess(chosenProvider.id)
+                }
+                container.cloudConnectivityMonitor.markReachable(if (isFreeEngine) usedModel else chosenProvider.displayName)
                 return usedLabel
             } catch (ce: kotlinx.coroutines.CancellationException) {
                 throw ce
             } catch (ex: Exception) {
                 val msg = ex.message.orEmpty()
                 val statusCode = CloudProviderHealthTracker.extractHttpStatus(msg)
-                lastCloudImageError = "${chosenProvider.displayName}: ${msg.take(180)}"
-                if (statusCode == 401 || statusCode == 429 || CloudProbeLogic.isConnectivityThrowable(ex)) {
-                    container.cloudProviderHealthTracker.recordFailure(
-                        providerId = chosenProvider.id,
-                        errorMessage = msg,
-                        httpStatus = statusCode
-                    )
+                if (isFreeEngine) {
+                    lastFreeImageError = msg.take(200)
+                } else {
+                    lastCloudImageError = "${chosenProvider.displayName}: ${msg.take(180)}"
+                    if (statusCode == 401 || statusCode == 429 || CloudProbeLogic.isConnectivityThrowable(ex)) {
+                        container.cloudProviderHealthTracker.recordFailure(
+                            providerId = chosenProvider.id,
+                            errorMessage = msg,
+                            httpStatus = statusCode
+                        )
+                    }
                 }
                 val shouldReprobe = CloudProbeLogic.isConnectivityThrowable(ex) ||
-                    CloudProbeLogic.shouldReprobeAfterCloudError(msg, statusCode)
+                    (!isFreeEngine && CloudProbeLogic.shouldReprobeAfterCloudError(msg, statusCode))
                 if (shouldReprobe) {
                     val stillOnline = container.cloudConnectivityMonitor.probe(
                         enabledProviders = currentUi.enabledCloudProviders,
@@ -2184,10 +2202,12 @@ class ChatViewModel(
             }
         }
 
-        val errMsg = if (!lastCloudImageError.isNullOrBlank()) {
-            "No se pudo generar la imagen en la nube ($lastCloudImageError). Verifica que tu API key tenga permisos y saldo para generación de imágenes."
-        } else {
-            appStrings.noLocalImageModelMsg
+        val errMsg = when {
+            !lastFreeImageError.isNullOrBlank() ->
+                "No se pudo generar la imagen gratis en la nube ($lastFreeImageError). Intenta de nuevo en unos momentos."
+            !lastCloudImageError.isNullOrBlank() ->
+                "No se pudo generar la imagen en la nube ($lastCloudImageError)."
+            else -> appStrings.noLocalImageModelMsg
         }
         saveCloudUnavailableResponse(assistantMsg, settings, errMsg, startMs, speakReply)
         return settings.agentName

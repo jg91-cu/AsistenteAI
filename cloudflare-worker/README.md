@@ -34,3 +34,10 @@ En tu repositorio **jg91-cu/AsistenteAI → Settings → Secrets and variables �
 
 ## 5. Recomendación de protección extra en Cloudflare
 En tu panel de Cloudflare → **Security → WAF / Rate limiting rules**, añade una regla sencilla (por ejemplo máx. 60 peticiones/minuto por IP) para evitar abusos sobre el cupo gratuito diario (100.000 peticiones/día).
+
+## 6. *(Opcional)* Activar generación de imágenes **gratis** con Cloudflare Workers AI
+Sin tarjeta ni API key adicional, Cloudflare ofrece **10.000 Neurons gratis al día** (~20–50 imágenes FLUX.1-schnell diarias):
+1. En tu Worker → **Settings → Bindings → Add → Workers AI**.
+2. Nombre de variable (Variable name): `AI`.
+3. Guarda y despliega el `worker.js` actualizado.
+Si no activas este binding, la app usará automáticamente el endpoint gratuito de **Pollinations.ai** como respaldo sin costo.

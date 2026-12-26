@@ -45,7 +45,8 @@ object CloudProxyHelper {
         "api.moonshot.ai",
         "api.moonshot.cn",
         "api.siliconflow.cn",
-        "api.siliconflow.com"
+        "api.siliconflow.com",
+        "image.pollinations.ai"
     )
 
     private val detectedGeoBlockedHosts: MutableSet<String> = ConcurrentHashMap.newKeySet()
@@ -256,6 +257,30 @@ object CloudProxyHelper {
             .header(HEADER_TARGET, targetUrl)
             .header(HEADER_TIMESTAMP, nowEpochSec.toString())
             .header(HEADER_SIGNATURE, signature)
+            .build()
+    }
+
+    /**
+     * Builds an HMAC-SHA256 signed POST request targeting a route directly on the
+     * configured Cloudflare Worker (e.g. `/image` backed by free Workers AI).
+     */
+    fun buildSignedWorkerPostRequest(
+        path: String,
+        body: okhttp3.RequestBody,
+        workerUrl: String = BuildConfig.PROXY_WORKER_URL,
+        appSecret: String = BuildConfig.PROXY_APP_SECRET,
+        nowEpochSec: Long = adjustedEpochSec()
+    ): Request? {
+        if (!isConfigured(workerUrl, appSecret)) return null
+        val cleanWorkerUrl = workerUrl.trim().trimEnd('/')
+        val cleanPath = if (path.startsWith("/")) path else "/$path"
+        val signature = computeSignature(appSecret.trim(), nowEpochSec, "POST", cleanPath)
+        return Request.Builder()
+            .url("$cleanWorkerUrl$cleanPath")
+            .header(HEADER_TARGET, cleanPath)
+            .header(HEADER_TIMESTAMP, nowEpochSec.toString())
+            .header(HEADER_SIGNATURE, signature)
+            .post(body)
             .build()
     }
 }
