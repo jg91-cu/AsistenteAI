@@ -89,4 +89,27 @@ class VoiceRamBudgetTest {
         assertNotNull(pickedSafe)
         assertEquals("qwen25_1_5b_q4km", pickedSafe?.id)
     }
+
+    @Test
+    fun twelveGbDevice_allowsEightGbTierModelsWithinRealRamBudgetButBlocksLargerModels() {
+        val twelveGb = profile(11.3f)
+        val whisperSmall = CatalogDefaults.localModels.first { it.id == "sherpa_whisper_small" }
+        val qwen7b = CatalogDefaults.localModels.first { it.id == "qwen25_7b_q4km" }
+        val llama8b = CatalogDefaults.localModels.first { it.id == "llama31_8b_q4km" }
+        val moonlight16b = CatalogDefaults.localModels.first { it.id == "kimi_moonlight_16b_a3b_q3ks" }
+        val qwen14b = CatalogDefaults.localModels.first { it.id == "qwen25_14b_q4km" }
+
+        val budget = DeviceAdvisor.computeVoiceRamBudget(twelveGb, whisperSmall)!!
+        assertEquals(7.8f, budget.maxChatRamGb, 0.1f)
+
+        // 8GB+ RAM tier models actually use ~5.7-6.0 GB peak RAM, so they fit inside ~7.8 GB chat budget
+        assertTrue(DeviceAdvisor.estimateChatModelRamGb(qwen7b) < budget.maxChatRamGb)
+        assertTrue(DeviceAdvisor.estimateChatModelRamGb(llama8b) < budget.maxChatRamGb)
+        assertTrue(DeviceAdvisor.canChatModelFitWithVoice(qwen7b, twelveGb, whisperSmall))
+        assertTrue(DeviceAdvisor.canChatModelFitWithVoice(llama8b, twelveGb, whisperSmall))
+
+        // Models whose peak RAM exceeds ~7.8 GB are still blocked
+        assertFalse(DeviceAdvisor.canChatModelFitWithVoice(moonlight16b, twelveGb, whisperSmall))
+        assertFalse(DeviceAdvisor.canChatModelFitWithVoice(qwen14b, twelveGb, whisperSmall))
+    }
 }

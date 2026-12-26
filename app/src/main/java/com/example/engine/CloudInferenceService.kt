@@ -41,6 +41,34 @@ class CloudInferenceService(
     private val json = Json { ignoreUnknownKeys = true }
     private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
 
+    companion object {
+        fun alternateMoonshotHost(host: String): String? = when (host.trim().lowercase()) {
+            "api.moonshot.ai" -> "api.moonshot.cn"
+            "api.moonshot.cn" -> "api.moonshot.ai"
+            else -> null
+        }
+
+        fun alternateKimiBaseUrl(baseUrl: String): String? {
+            val normalized = baseUrl.trim().trimEnd('/')
+            val uri = runCatching { java.net.URI(normalized) }.getOrNull() ?: return null
+            val targetHost = alternateMoonshotHost(uri.host.orEmpty()) ?: return null
+            return java.net.URI(
+                uri.scheme,
+                uri.userInfo,
+                targetHost,
+                uri.port,
+                uri.rawPath,
+                uri.rawQuery,
+                uri.rawFragment
+            ).toString().trimEnd('/')
+        }
+
+        fun swapRequestHost(request: Request, targetHost: String): Request {
+            val newUrl = request.url.newBuilder().host(targetHost).build()
+            return request.newBuilder().url(newUrl).build()
+        }
+    }
+
     private data class ProxyCallResult(
         val response: okhttp3.Response,
         val prefetchedErrorBody: String? = null
@@ -129,6 +157,37 @@ class CloudInferenceService(
         return ProxyCallResult(proxiedResp)
     }
 
+    private fun executeWithKimiHostFallback(
+        type: CloudProviderType,
+        request: Request
+    ): Pair<ProxyCallResult, String?> {
+        val firstResult = executeWithAutoProxy(request)
+        if (type != CloudProviderType.KIMI || firstResult.response.code != 401) {
+            return firstResult to null
+        }
+        val errBody = firstResult.prefetchedErrorBody
+            ?: runCatching { firstResult.response.body?.string().orEmpty() }.getOrDefault("")
+        if (CloudProxyHelper.isExpiredTimestampError(401, errBody)) {
+            return ProxyCallResult(firstResult.response, prefetchedErrorBody = errBody) to null
+        }
+        val altHost = alternateMoonshotHost(request.url.host)
+            ?: return ProxyCallResult(firstResult.response, prefetchedErrorBody = errBody) to null
+        val altResult = executeWithAutoProxy(swapRequestHost(request, altHost))
+        if (altResult.response.isSuccessful) {
+            firstResult.response.close()
+            return altResult to altHost
+        }
+        val altErrBody = altResult.prefetchedErrorBody
+            ?: runCatching { altResult.response.body?.string().orEmpty() }.getOrDefault("")
+        return if (altResult.response.code == 401) {
+            altResult.response.close()
+            ProxyCallResult(firstResult.response, prefetchedErrorBody = errBody) to null
+        } else {
+            firstResult.response.close()
+            ProxyCallResult(altResult.response, prefetchedErrorBody = altErrBody) to altHost
+        }
+    }
+
     suspend fun testConnection(provider: CloudProviderEntity): Result<String> =
         testSingleKey(provider, null).map { it.message }
 
@@ -163,7 +222,7 @@ class CloudInferenceService(
                 }
             }
 
-            val callResult = executeWithAutoProxy(requestBuilder.get().build())
+            val (callResult, resolvedKimiHost) = executeWithKimiHostFallback(type, requestBuilder.get().build())
             callResult.response.use { resp ->
                 val elapsed = System.currentTimeMillis() - start
                 val rawBody = callResult.prefetchedErrorBody ?: resp.body?.string().orEmpty()
@@ -180,11 +239,15 @@ class CloudInferenceService(
                 } else {
                     provider.selectedModel
                 }
+                val resolvedBaseUrl = if (resolvedKimiHost != null) {
+                    alternateKimiBaseUrl(cleanBase)
+                } else null
                 val suffix = if (discovered.isNotEmpty()) " (${discovered.size} modelos)" else ""
                 CloudConnectionTestResult(
                     message = "Connected (${elapsed} ms) • $modelShown$suffix",
                     elapsedMs = elapsed,
-                    discoveredModels = discovered
+                    discoveredModels = discovered,
+                    resolvedBaseUrl = resolvedBaseUrl
                 )
             }
         }
@@ -296,7 +359,7 @@ class CloudInferenceService(
                 var shouldContinueModel = false
                 var shouldBreakToNextKey = false
 
-                val callResult = executeWithAutoProxy(request)
+                val (callResult, _) = executeWithKimiHostFallback(type, request)
                 callResult.response.use { response ->
                     if (!response.isSuccessful) {
                         val err = (callResult.prefetchedErrorBody ?: response.body?.string().orEmpty())

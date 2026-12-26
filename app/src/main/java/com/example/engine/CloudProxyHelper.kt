@@ -42,6 +42,7 @@ object CloudProxyHelper {
      */
     val allowedHosts: Set<String> = geoRestrictedHosts + setOf(
         "api.deepseek.com",
+        "api.moonshot.ai",
         "api.moonshot.cn",
         "api.siliconflow.cn",
         "api.siliconflow.com"

@@ -1,5 +1,6 @@
 package com.example
 
+import com.example.engine.CloudInferenceService
 import com.example.engine.CloudProxyHelper
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -61,6 +62,15 @@ class CloudProxyHelperTest {
         assertFalse(
             CloudProxyHelper.shouldAutoUseProxy(
                 "https://api.deepseek.com/v1/chat/completions",
+                workerUrl = workerUrl,
+                appSecret = appSecret
+            )
+        )
+        assertTrue(CloudProxyHelper.isAllowedHost("https://api.moonshot.ai/v1/chat/completions"))
+        assertTrue(CloudProxyHelper.isAllowedHost("https://api.moonshot.cn/v1/chat/completions"))
+        assertFalse(
+            CloudProxyHelper.shouldAutoUseProxy(
+                "https://api.moonshot.ai/v1/chat/completions",
                 workerUrl = workerUrl,
                 appSecret = appSecret
             )
@@ -172,5 +182,35 @@ class CloudProxyHelperTest {
         )
         assertEquals(cloudUrl, afterDisabled.url.toString())
         assertEquals(null, afterDisabled.header(CloudProxyHelper.HEADER_TARGET))
+    }
+
+    @Test
+    fun alternateKimiBaseUrl_swapsGlobalAndChinaHostsOnly() {
+        assertEquals(
+            "https://api.moonshot.cn/v1",
+            CloudInferenceService.alternateKimiBaseUrl("https://api.moonshot.ai/v1")
+        )
+        assertEquals(
+            "https://api.moonshot.ai/v1",
+            CloudInferenceService.alternateKimiBaseUrl("https://api.moonshot.cn/v1/")
+        )
+        assertEquals(
+            null,
+            CloudInferenceService.alternateKimiBaseUrl("https://api.deepseek.com/v1")
+        )
+    }
+
+    @Test
+    fun swapRequestHost_preservesPathQueryMethodAndAuthHeader() {
+        val original = Request.Builder()
+            .url("https://api.moonshot.ai/v1/models?foo=bar")
+            .addHeader("Authorization", "Bearer sk-kimi-test")
+            .get()
+            .build()
+
+        val swapped = CloudInferenceService.swapRequestHost(original, "api.moonshot.cn")
+        assertEquals("https://api.moonshot.cn/v1/models?foo=bar", swapped.url.toString())
+        assertEquals("GET", swapped.method)
+        assertEquals("Bearer sk-kimi-test", swapped.header("Authorization"))
     }
 }

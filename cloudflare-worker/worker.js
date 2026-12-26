@@ -9,6 +9,7 @@ const DEFAULT_ALLOWED_HOSTS = new Set([
   "api.anthropic.com",
   "generativelanguage.googleapis.com",
   "api.deepseek.com",
+  "api.moonshot.ai",
   "api.moonshot.cn",
   "openrouter.ai",
   "api.groq.com",

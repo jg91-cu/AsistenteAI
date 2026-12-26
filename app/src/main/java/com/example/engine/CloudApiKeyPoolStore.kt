@@ -38,7 +38,8 @@ data class ResolvedApiKey(
 data class CloudConnectionTestResult(
     val message: String,
     val elapsedMs: Long,
-    val discoveredModels: List<String>
+    val discoveredModels: List<String>,
+    val resolvedBaseUrl: String? = null
 )
 
 object CloudKeyRotationHelper {

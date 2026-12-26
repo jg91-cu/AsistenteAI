@@ -931,16 +931,7 @@ class ModelsViewModel(
                 val str = stringsForLanguage(lang)
                 val budget = currentState.voiceRamBudget
                 val message = if (budget != null && model.capability != ModelCapability.VOICE.name) {
-                    val chatNeed = DeviceAdvisor.estimateChatModelRamGb(model)
-                    String.format(
-                        "%s necesita ~%.1f GB, pero con %s (~%.1f GB) + margen Android (%.1f GB) solo quedan %.1f GB libres.",
-                        model.name,
-                        chatNeed,
-                        budget.activeVoiceModelName,
-                        budget.voiceRamGb,
-                        budget.androidMarginGb,
-                        budget.maxChatRamGb
-                    )
+                    "${model.name} necesita más RAM disponible junto al modelo de voz activo (${budget.activeVoiceModelName})."
                 } else {
                     str.incompatibleDownloadBlockedMsg
                 }
@@ -1153,6 +1144,7 @@ class ModelsViewModel(
                     container.cloudProviderHealthTracker.recordSuccess(provider.id)
                     cloudDao.upsertProvider(
                         provider.copy(
+                            baseUrl = result.resolvedBaseUrl ?: provider.baseUrl,
                             selectedModel = resolvedModel,
                             availableModelsCsv = if (mergedModels.isNotEmpty()) mergedModels.joinToString(",") else provider.availableModelsCsv,
                             isConfigured = true,

@@ -209,5 +209,37 @@ class HybridRoutingAndCompatibilityTest {
         val rankedBoth = HybridModelRouter.rankCloudModels(PromptIntent.QUICK_CHAT, listOf(untestedCloud, verifiedCloud))
         assertEquals("provider_openai", rankedBoth.first().first.id)
     }
+
+    @Test
+    fun hybridRouter_detectsBroaderExplanationRequestsAndEvasiveQuestions() {
+        assertTrue(HybridModelRouter.isMoreContextRequest("Dame una explicación más amplia"))
+        assertTrue(HybridModelRouter.isMoreContextRequest("más contexto por favor"))
+        assertTrue(HybridModelRouter.isMoreContextRequest("quiero saber más"))
+        assertTrue(HybridModelRouter.isMoreContextRequest("no me convence esa respuesta"))
+        assertTrue(HybridModelRouter.isMoreContextRequest("I want to know more"))
+        assertFalse(HybridModelRouter.isMoreContextRequest("¿Qué hora es?"))
+
+        // Evasive clarifying questions should be caught and escalated
+        assertTrue(
+            HybridModelRouter.asksClarifyingQuestionInsteadOfAnswering(
+                "Claro, ¿quieres saber algo específico sobre este tema?"
+            )
+        )
+        assertTrue(
+            HybridModelRouter.indicatesInsufficientContext(
+                "¿Hay algún aspecto en particular en el que te gustaría profundizar?"
+            )
+        )
+        assertTrue(
+            HybridModelRouter.asksClarifyingQuestionInsteadOfAnswering(
+                "Would you like to know something specific?"
+            )
+        )
+
+        // A genuinely long, thorough explanation ending in a polite closing question must NOT be flagged
+        val longDetailedReply = "La fotosíntesis es el proceso mediante el cual las plantas convierten la luz solar en energía química. ".repeat(8) +
+            "¿Te gustaría saber algo más en específico?"
+        assertFalse(HybridModelRouter.asksClarifyingQuestionInsteadOfAnswering(longDetailedReply))
+    }
 }
 

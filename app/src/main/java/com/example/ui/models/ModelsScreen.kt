@@ -455,38 +455,6 @@ fun ModelsScreen(
                 }
             }
 
-            uiState.voiceRamBudget?.let { budget ->
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(vertical = 4.dp)
-                        .testTag("voice_ram_budget_banner")
-                ) {
-                    Column(
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp)
-                    ) {
-                        Text(
-                            text = "Presupuesto RAM con voz local (${budget.activeVoiceModelName})",
-                            style = MaterialTheme.typography.labelLarge,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer
-                        )
-                        Text(
-                            text = String.format(
-                                "Voz: ~%.1f GB  •  Margen Android: %.1f GB  •  Disponible para Chat: %.1f GB",
-                                budget.voiceRamGb,
-                                budget.androidMarginGb,
-                                budget.maxChatRamGb
-                            ),
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
-                        )
-                    }
-                }
-            }
-
             LazyColumn(
                 modifier = Modifier.fillMaxSize(),
                 contentPadding = PaddingValues(vertical = 10.dp),

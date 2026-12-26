@@ -96,6 +96,10 @@ abstract class AsistenteAiDatabase : RoomDatabase() {
                         sqliteDb.execSQL(
                             "DELETE FROM local_models WHERE capability IN ('IMAGE', 'VISION')"
                         )
+                        sqliteDb.execSQL(
+                            "UPDATE cloud_providers SET baseUrl = 'https://api.moonshot.ai/v1' " +
+                                "WHERE id = 'provider_kimi' AND baseUrl = 'https://api.moonshot.cn/v1'"
+                        )
                     }
                 })
                 .build()
@@ -524,7 +528,7 @@ object CatalogDefaults {
             id = "provider_kimi",
             type = CloudProviderType.KIMI.name,
             displayName = "Kimi (Moonshot AI)",
-            baseUrl = "https://api.moonshot.cn/v1",
+            baseUrl = "https://api.moonshot.ai/v1",
             selectedModel = "moonshot-v1-8k",
             availableModelsCsv = "moonshot-v1-8k,moonshot-v1-32k,moonshot-v1-128k"
         ),

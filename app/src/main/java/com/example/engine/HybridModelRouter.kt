@@ -384,6 +384,25 @@ object HybridModelRouter {
             "amplia",
             "ampliar",
             "amplia la respuesta",
+            "explicacion mas amplia",
+            "respuesta mas amplia",
+            "mas amplia",
+            "mas amplio",
+            "mas extens",
+            "mas larga",
+            "mas largo",
+            "quiero saber mas",
+            "saber mas",
+            "aprender mas",
+            "conocer mas",
+            "puedes ampliar",
+            "podrias ampliar",
+            "puedes detallar",
+            "no me convence",
+            "mejor respuesta",
+            "respuesta mejor",
+            "no me quedo claro",
+            "explica con mas",
             "profundiza",
             "profundizar",
             "a fondo",
@@ -399,7 +418,15 @@ object HybridModelRouter {
             "more info",
             "more information",
             "tell me more",
+            "want to know more",
+            "know more",
             "explain more",
+            "broader explanation",
+            "wider explanation",
+            "longer explanation",
+            "more thorough",
+            "not convinced",
+            "better answer",
             "go deeper",
             "elaborate",
             "expand on"
@@ -407,9 +434,61 @@ object HybridModelRouter {
         return phrases.any { it in norm }
     }
 
+    fun asksClarifyingQuestionInsteadOfAnswering(response: String): Boolean {
+        val norm = normalizeText(response)
+        if (norm.isBlank() || norm.length > 520) return false
+        val evasivePhrases = listOf(
+            "algo especifico",
+            "algo en especifico",
+            "algo en particular",
+            "algo concreto",
+            "algo en concreto",
+            "aspecto especifico",
+            "punto especifico",
+            "parte especifica",
+            "tema especifico",
+            "en que aspecto",
+            "que aspecto quieres",
+            "que aspecto te gustaria",
+            "que parte quieres",
+            "que parte te gustaria",
+            "que tema quieres",
+            "que tema te gustaria",
+            "sobre que quieres",
+            "en que te gustaria profundizar",
+            "que te gustaria saber",
+            "que deseas saber",
+            "quieres saber algo",
+            "te gustaria saber algo",
+            "necesitas saber algo",
+            "te interesa algun",
+            "dime que aspecto",
+            "dime que parte",
+            "dime exactamente que",
+            "especificame",
+            "se mas especifico",
+            "puedes ser mas especifico",
+            "something specific",
+            "anything specific",
+            "particular aspect",
+            "specific aspect",
+            "what would you like to know",
+            "which part would you like",
+            "what specifically",
+            "tell me which part",
+            "would you like me to focus",
+            "could you be more specific"
+        )
+        if (evasivePhrases.any { it in norm }) return true
+        return norm.length < 360 &&
+            "?" in norm &&
+            containsAny(norm, "especific", "particular", "concret", "profundiz", "enfoq", "specific")
+    }
+
     fun indicatesInsufficientContext(response: String): Boolean {
         val norm = normalizeText(response)
         if (norm.isBlank()) return false
+        if (asksClarifyingQuestionInsteadOfAnswering(response)) return true
         val phrases = listOf(
             "no tengo mas informacion",
             "no tengo informacion suficiente",

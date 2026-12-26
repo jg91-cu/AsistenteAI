@@ -1309,7 +1309,7 @@ class ChatViewModel(
                                 setAssistantActivity(AssistantActivityKind.LOADING_MODEL, "Revisando memoria libre")
                                 chatDao.upsertMessage(
                                     assistantMsg.copy(
-                                        content = "Claro, revisando la memoria libre para darte una respuesta más detallada...",
+                                        content = "Claro, revisando la memoria libre para darte una explicación más amplia...",
                                         modelLabel = settings.agentName
                                     )
                                 )
@@ -1319,7 +1319,15 @@ class ChatViewModel(
                                     readyModels = readyLocalCandidates,
                                     freeRamProfile = measuredFreeRamProfile,
                                     intent = decision.intent,
-                                    tightMargin = false
+                                    tightMargin = false,
+                                    activeVoiceModel = activeLocalVoiceModel
+                                ) ?: HybridModelRouter.pickBestModelForFreeRam(
+                                    currentModel = decision.model,
+                                    readyModels = readyLocalCandidates,
+                                    freeRamProfile = measuredFreeRamProfile,
+                                    intent = decision.intent,
+                                    tightMargin = true,
+                                    activeVoiceModel = activeLocalVoiceModel
                                 )
                             }
                             com.example.engine.LocalEscalationLevel.NONE -> null
@@ -1331,24 +1339,57 @@ class ChatViewModel(
                                 readyModels = readyLocalCandidates,
                                 freeRamProfile = devProfileBefore,
                                 intent = decision.intent,
-                                tightMargin = false
+                                tightMargin = false,
+                                activeVoiceModel = activeLocalVoiceModel
                             )
                         } else null
 
-                        val detailedLocalSystemPrompt = if (wantsMoreContext ||
-                            Regex("""\b(paso|pasos|como|cómo|guia|guía|detallad|steps|how to|detailed)\b""", RegexOption.IGNORE_CASE)
-                                .containsMatchIn(promptForModel)
-                        ) {
-                            "$effectiveLocalSystemPrompt\n\n[DETAILED STEP-BY-STEP RULE]\nGive a complete, concrete, numbered step-by-step guide (1., 2., 3., ...) with exact menu names/actions/options. Do NOT reply with a one-sentence summary or vague phrases like 'sigue los pasos de seguridad'."
+                        val isHowToPrompt = Regex(
+                            """\b(paso|pasos|como|cómo|guia|guía|detallad|steps|how to|detailed)\b""",
+                            RegexOption.IGNORE_CASE
+                        ).containsMatchIn(promptForModel)
+                        val detailedLocalSystemPrompt = buildString {
+                            append(effectiveLocalSystemPrompt)
+                            if (wantsMoreContext) {
+                                append("\n\n[MANDATORY BROAD EXPLANATION RULE - NO CLARIFYING QUESTIONS]\n")
+                                append("The user explicitly asked for a broader explanation, more context, or to know more about the previous topic in this conversation.\n")
+                                append("- NEVER ask if they want to know something specific, which aspect interests them, or any clarifying question before answering.\n")
+                                append("- Immediately provide a substantially broader, richer, well-structured explanation in the same language as the user.\n")
+                                append("- Cover background/context, how it works or why it happens, key concepts and nuances, concrete examples, and practical takeaways.\n")
+                                append("- Do NOT repeat a short summary or end with a question instead of explaining.")
+                            }
+                            if (isHowToPrompt) {
+                                append("\n\n[DETAILED STEP-BY-STEP RULE]\n")
+                                append("Give a complete, concrete, numbered step-by-step guide (1., 2., 3., ...) with exact menu names/actions/options. Do NOT reply with a one-sentence summary or vague phrases like 'sigue los pasos de seguridad'.")
+                            }
+                        }
+
+                        val effectiveLocalSettings = if (wantsMoreContext) {
+                            settings.copy(maxTokens = settings.maxTokens.coerceAtLeast(1024))
                         } else {
-                            effectiveLocalSystemPrompt
+                            settings
+                        }
+                        val previousUserTopic = if (wantsMoreContext) {
+                            history.dropLast(1)
+                                .lastOrNull { it.role == MessageRole.USER.name && it.content.isNotBlank() }
+                                ?.content
+                                ?.trim()
+                                ?.take(220)
+                                .orEmpty()
+                        } else ""
+                        val promptForLocalExecution = when {
+                            decision.intent == com.example.engine.PromptIntent.IMAGE_GENERATION ||
+                                (selectedEscalationModel ?: decision.model).capability == ModelCapability.IMAGE.name ->
+                                resolvedImagePrompt
+                            wantsMoreContext && previousUserTopic.isNotBlank() ->
+                                "$promptForModel\n(Sin preguntarme qué aspecto específico quiero: dame directamente una explicación más amplia y completa sobre «$previousUserTopic» con contexto, detalles y ejemplos.)"
+                            else -> promptForModel
                         }
 
                         val initialModel = selectedEscalationModel ?: decision.model
                         val usedTightDeepMode = isDeepEscalation && selectedEscalationModel != null
                         val isImageTask = decision.intent == com.example.engine.PromptIntent.IMAGE_GENERATION ||
                             initialModel.capability == ModelCapability.IMAGE.name
-                        val promptForLocalExecution = if (isImageTask) resolvedImagePrompt else promptForModel
                         modelLabel = initialModel.name
                         val statusText = when {
                             isImageTask -> {
@@ -1361,7 +1402,7 @@ class ChatViewModel(
                             }
                             wantsMoreContext && selectedEscalationModel != null -> {
                                 setAssistantActivity(AssistantActivityKind.LOADING_MODEL, "Cargando ${initialModel.name}")
-                                "Claro, usando **${initialModel.name}** para darte una respuesta más detallada..."
+                                "Claro, usando **${initialModel.name}** para darte una explicación más amplia..."
                             }
                             else -> ""
                         }
@@ -1385,38 +1426,52 @@ class ChatViewModel(
                                 systemPrompt = detailedLocalSystemPrompt,
                                 history = history,
                                 assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
-                                settings = settings,
+                                settings = effectiveLocalSettings,
                                 startMs = startMs,
-                                speakReply = speakReply && !usedTightDeepMode,
-                                suppressTts = canEscalateAfterFirstReply || usedTightDeepMode,
+                                speakReply = speakReply && !usedTightDeepMode && !wantsMoreContext,
+                                suppressTts = canEscalateAfterFirstReply || usedTightDeepMode || wantsMoreContext,
                                 allowPluginExecution = isPluginServiceReq,
                                 tightMemoryMode = usedTightDeepMode
                             )
-                            val finalLocalReply = if (canEscalateAfterFirstReply &&
-                                passiveLargerModel != null &&
+                            val postReplyLargerCandidate = when {
+                                canEscalateAfterFirstReply -> passiveLargerModel
+                                wantsMoreContext && HybridModelRouter.indicatesInsufficientContext(firstReply) -> {
+                                    HybridModelRouter.pickBestModelForFreeRam(
+                                        currentModel = initialModel,
+                                        readyModels = readyLocalCandidates,
+                                        freeRamProfile = measuredFreeRamProfile ?: devProfileBefore,
+                                        intent = decision.intent,
+                                        tightMargin = true,
+                                        activeVoiceModel = activeLocalVoiceModel
+                                    )
+                                }
+                                else -> null
+                            }
+                            val finalLocalReply = if (postReplyLargerCandidate != null &&
                                 HybridModelRouter.indicatesInsufficientContext(firstReply)
                             ) {
-                                modelLabel = passiveLargerModel.name
+                                modelLabel = postReplyLargerCandidate.name
                                 chatDao.upsertMessage(
                                     assistantMsg.copy(
-                                        content = "Claro, usando **${passiveLargerModel.name}** para darte una respuesta más detallada...",
+                                        content = "Cambiando a **${postReplyLargerCandidate.name}** para darte una explicación más amplia...",
                                         modelLabel = modelLabel
                                     )
                                 )
                                 try {
                                     executeLocalModelInference(
-                                        model = passiveLargerModel,
+                                        model = postReplyLargerCandidate,
                                         session = session,
-                                        prompt = promptForModel,
+                                        prompt = promptForLocalExecution,
                                         imgUri = imgUri,
                                         systemPrompt = detailedLocalSystemPrompt,
                                         history = history,
                                         assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
-                                        settings = settings,
+                                        settings = effectiveLocalSettings,
                                         startMs = startMs,
                                         speakReply = speakReply && exportRequest == null,
                                         suppressTts = exportRequest != null,
-                                        allowPluginExecution = false
+                                        allowPluginExecution = false,
+                                        tightMemoryMode = wantsMoreContext
                                     )
                                 } catch (ce: kotlinx.coroutines.CancellationException) {
                                     throw ce
@@ -1434,6 +1489,48 @@ class ChatViewModel(
                                     }
                                     firstReply
                                 }
+                            } else if (wantsMoreContext &&
+                                HybridModelRouter.asksClarifyingQuestionInsteadOfAnswering(firstReply)
+                            ) {
+                                // No larger local model fits in RAM, so retry once with a direct non-question expansion prompt
+                                val retryTopic = previousUserTopic.ifBlank { "el tema anterior" }
+                                val retryPrompt = "Explica con amplio detalle, contexto, ejemplos y conceptos clave sobre: «$retryTopic». PROHIBIDO hacer preguntas o pedirme que especifique."
+                                val retried = try {
+                                    executeLocalModelInference(
+                                        model = initialModel,
+                                        session = session,
+                                        prompt = retryPrompt,
+                                        imgUri = imgUri,
+                                        systemPrompt = detailedLocalSystemPrompt,
+                                        history = history,
+                                        assistantMsg = assistantMsg.copy(modelLabel = modelLabel),
+                                        settings = effectiveLocalSettings,
+                                        startMs = startMs,
+                                        speakReply = speakReply && exportRequest == null,
+                                        suppressTts = exportRequest != null,
+                                        allowPluginExecution = false,
+                                        tightMemoryMode = usedTightDeepMode
+                                    )
+                                } catch (ce: kotlinx.coroutines.CancellationException) {
+                                    throw ce
+                                } catch (_: Throwable) {
+                                    null
+                                }
+                                val bestReply = if (!retried.isNullOrBlank() &&
+                                    !HybridModelRouter.asksClarifyingQuestionInsteadOfAnswering(retried) &&
+                                    retried.length >= firstReply.length
+                                ) retried else firstReply
+                                chatDao.upsertMessage(
+                                    assistantMsg.copy(
+                                        content = bestReply,
+                                        modelLabel = modelLabel,
+                                        latencyMs = System.currentTimeMillis() - startMs
+                                    )
+                                )
+                                if (speakReply && exportRequest == null && bestReply.isNotBlank()) {
+                                    container.agentManager.speakAssistantReply(bestReply, forceSpeak = true)
+                                }
+                                bestReply
                             } else {
                                 if (usedTightDeepMode && firstReply.isNotBlank() && exportRequest == null) {
                                     val extraNote = if (hadExtraLoadedModels) {
@@ -1454,7 +1551,7 @@ class ChatViewModel(
                                     }
                                     annotated
                                 } else {
-                                    if (canEscalateAfterFirstReply && speakReply && exportRequest == null && firstReply.isNotBlank()) {
+                                    if ((canEscalateAfterFirstReply || wantsMoreContext) && speakReply && exportRequest == null && firstReply.isNotBlank()) {
                                         container.agentManager.speakAssistantReply(firstReply, forceSpeak = true)
                                     }
                                     firstReply
