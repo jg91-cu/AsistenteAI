@@ -28,6 +28,7 @@ import com.example.engine.DownloadProgressState
 import com.example.engine.EtecsaPluginExecutor
 import com.example.engine.LoadedEngineState
 import com.example.engine.ModelCompatibilityTier
+import com.example.engine.VoiceRamBudget
 import com.example.ui.i18n.stringsForLanguage
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -64,6 +65,8 @@ data class ModelsUiState(
     val userPreferences: List<String> = emptyList(),
     val speechRecognitionMode: SpeechRecognitionMode = SpeechRecognitionMode.ANDROID_GOOGLE,
     val activeOfflineSttModelId: String = "",
+    val activeOfflineVoiceModel: LocalModelEntity? = null,
+    val voiceRamBudget: VoiceRamBudget? = null,
     val isOfflineSttLoaded: Boolean = false,
     val exportingModelId: String? = null,
     val isImportingModel: Boolean = false,
@@ -141,6 +144,21 @@ class ModelsViewModel(
         val poolConfigs = values[7] as Map<String, CloudProviderPoolConfig>
         val local = values[8] as ModelsUiState
         val cubaStatus = container.etecsaPluginExecutor.detectCubanNumberInfo(settings)
+        val activeVoiceModel = if (
+            settings.speechRecognitionMode == SpeechRecognitionMode.INTEGRATED_SHERPA_ONNX || sttLoaded
+        ) {
+            val readyVoice = models.filter {
+                it.isDownloaded &&
+                    (it.capability == ModelCapability.VOICE.name || it.capability == ModelCapability.AUDIO.name) &&
+                    it.runtimeEngine == "sherpa-onnx"
+            }
+            readyVoice.firstOrNull { it.id == settings.activeOfflineSttModelId }
+                ?: readyVoice.firstOrNull { it.id == "sherpa_whisper_base" }
+                ?: readyVoice.firstOrNull()
+        } else {
+            null
+        }
+        val voiceBudget = DeviceAdvisor.computeVoiceRamBudget(local.deviceProfile, activeVoiceModel)
         local.copy(
             allModels = models,
             cloudProviders = providers,
@@ -153,6 +171,8 @@ class ModelsViewModel(
             userPreferences = settings.userPreferences,
             speechRecognitionMode = settings.speechRecognitionMode,
             activeOfflineSttModelId = settings.activeOfflineSttModelId,
+            activeOfflineVoiceModel = activeVoiceModel,
+            voiceRamBudget = voiceBudget,
             isOfflineSttLoaded = sttLoaded,
             exportingModelId = exportingId,
             agentEnabled = settings.agentEnabled,
@@ -897,7 +917,11 @@ class ModelsViewModel(
 
     fun downloadModel(model: LocalModelEntity) {
         val currentState = uiState.value
-        val tier = DeviceAdvisor.assessCompatibility(model, currentState.deviceProfile)
+        val tier = DeviceAdvisor.assessCompatibility(
+            model = model,
+            profile = currentState.deviceProfile,
+            activeVoiceModel = currentState.activeOfflineVoiceModel
+        )
         if (!model.isDownloaded &&
             tier == ModelCompatibilityTier.INCOMPATIBLE &&
             !currentState.allowIncompatibleModels
@@ -905,7 +929,22 @@ class ModelsViewModel(
             viewModelScope.launch {
                 val lang = container.settingsStore.settings.first().languageCode
                 val str = stringsForLanguage(lang)
-                _localUi.update { it.copy(snackbarMessage = str.incompatibleDownloadBlockedMsg) }
+                val budget = currentState.voiceRamBudget
+                val message = if (budget != null && model.capability != ModelCapability.VOICE.name) {
+                    val chatNeed = DeviceAdvisor.estimateChatModelRamGb(model)
+                    String.format(
+                        "%s necesita ~%.1f GB, pero con %s (~%.1f GB) + margen Android (%.1f GB) solo quedan %.1f GB libres.",
+                        model.name,
+                        chatNeed,
+                        budget.activeVoiceModelName,
+                        budget.voiceRamGb,
+                        budget.androidMarginGb,
+                        budget.maxChatRamGb
+                    )
+                } else {
+                    str.incompatibleDownloadBlockedMsg
+                }
+                _localUi.update { it.copy(snackbarMessage = message) }
             }
             return
         }

@@ -142,6 +142,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.layout.ContentScale
@@ -709,7 +710,10 @@ fun ChatScreen(
                             ListItem(
                                 headlineContent = { Text(strings.attachCamera) },
                                 supportingContent = {
-                                    Text(if (supportsVision) strings.attachCameraSubtitle else strings.visionUnsupportedHint)
+                                    Text(
+                                        if (supportsVision) strings.attachCameraSubtitle
+                                        else "Requiere un modelo en la nube con visión conectado"
+                                    )
                                 },
                                 leadingContent = {
                                     Icon(
@@ -720,6 +724,7 @@ fun ChatScreen(
                                 },
                                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                                 modifier = Modifier
+                                    .alpha(if (supportsVision) 1f else 0.42f)
                                     .clip(RoundedCornerShape(14.dp))
                                     .clickable {
                                         showAttachmentSheet = false
@@ -738,7 +743,10 @@ fun ChatScreen(
                             ListItem(
                                 headlineContent = { Text(strings.attachImages) },
                                 supportingContent = {
-                                    Text(if (supportsVision) strings.attachImagesSubtitle else strings.visionUnsupportedHint)
+                                    Text(
+                                        if (supportsVision) strings.attachImagesSubtitle
+                                        else "Requiere un modelo en la nube con visión conectado"
+                                    )
                                 },
                                 leadingContent = {
                                     Icon(
@@ -749,6 +757,7 @@ fun ChatScreen(
                                 },
                                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                                 modifier = Modifier
+                                    .alpha(if (supportsVision) 1f else 0.42f)
                                     .clip(RoundedCornerShape(14.dp))
                                     .clickable {
                                         showAttachmentSheet = false
@@ -767,7 +776,7 @@ fun ChatScreen(
                                 supportingContent = {
                                     Text(
                                         if (supportsDocument) strings.attachDocumentSubtitle
-                                        else "Requiere un modelo local de Chat o una API en la nube"
+                                        else "Requiere un modelo en la nube conectado"
                                     )
                                 },
                                 leadingContent = {
@@ -779,6 +788,7 @@ fun ChatScreen(
                                 },
                                 colors = ListItemDefaults.colors(containerColor = Color.Transparent),
                                 modifier = Modifier
+                                    .alpha(if (supportsDocument) 1f else 0.42f)
                                     .clip(RoundedCornerShape(14.dp))
                                     .clickable {
                                         showAttachmentSheet = false
@@ -1108,31 +1118,20 @@ fun ChatScreen(
             onDismissRequest = { missingAttachmentModelType = null },
             title = {
                 Text(
-                    if (isPhoto) "Se requiere un modelo de visión"
-                    else "Se requiere un modelo para documentos"
+                    if (isPhoto) "Se requiere un modelo en la nube con visión"
+                    else "Se requiere un modelo en la nube para documentos"
                 )
             },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text(
                         if (isPhoto) {
-                            "Para analizar una foto, primero descarga un modelo local de Visión o conecta una API en la nube compatible. Después podrás subir la foto."
+                            "Antes debes configurar y conectar algún modelo en la nube que soporte análisis de fotos (por ejemplo: Gemini, OpenAI, Anthropic u OpenRouter). Después podrás usar la cámara y la galería."
                         } else {
-                            "Para analizar un documento, primero descarga un modelo local de Chat o conecta una API en la nube. Después podrás subir el archivo."
+                            "Antes debes configurar y conectar algún modelo en la nube que soporte análisis de documentos. Después podrás adjuntar archivos PDF, DOCX o texto."
                         }
                     )
                     Button(
-                        onClick = {
-                            missingAttachmentModelType = null
-                            onNavigateToModelsTab(ModelsTab.CATALOG)
-                        },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("missing_attachment_download_local_button")
-                    ) {
-                        Text("Descargar modelo local")
-                    }
-                    FilledTonalButton(
                         onClick = {
                             missingAttachmentModelType = null
                             onNavigateToModelsTab(ModelsTab.CLOUD_APIS)
@@ -1141,7 +1140,7 @@ fun ChatScreen(
                             .fillMaxWidth()
                             .testTag("missing_attachment_connect_cloud_button")
                     ) {
-                        Text("Conectar API en la nube")
+                        Text("Configurar modelo en la nube")
                     }
                 }
             },
@@ -1150,7 +1149,7 @@ fun ChatScreen(
                     onClick = { missingAttachmentModelType = null },
                     modifier = Modifier.testTag("missing_attachment_cancel_button")
                 ) {
-                    Text("Cancelar")
+                    Text("Entendido")
                 }
             }
         )
@@ -1830,25 +1829,30 @@ private fun modelSupportsVision(uiState: ChatUiState): Boolean {
 }
 
 private fun modelSupportsDocument(uiState: ChatUiState): Boolean {
-    val hasLocalText = uiState.engineState.loadedChatModel != null ||
-        uiState.downloadedLocalModels.any { it.supportsCapability(ModelCapability.CHAT) }
-    val hasCloudConfigured = uiState.isOnline && uiState.enabledCloudProviders.any {
+    return uiState.isOnline && uiState.enabledCloudProviders.any {
         it.isEnabled && it.hasConfiguredParameters()
     }
-    return hasLocalText || hasCloudConfigured
 }
 
 private fun cloudProviderSupportsVision(provider: CloudProviderEntity?): Boolean {
     if (provider == null) return false
     val type = runCatching { CloudProviderType.valueOf(provider.type) }
         .getOrDefault(CloudProviderType.CUSTOM)
-    val modelLower = provider.selectedModel.lowercase()
-    return when (type) {
-        CloudProviderType.OPENAI,
-        CloudProviderType.ANTHROPIC,
-        CloudProviderType.GEMINI,
-        CloudProviderType.OPENROUTER -> true
-        else -> "vision" in modelLower || "vl" in modelLower || "llava" in modelLower || "4o" in modelLower
+    if (type in setOf(
+            CloudProviderType.OPENAI,
+            CloudProviderType.ANTHROPIC,
+            CloudProviderType.GEMINI,
+            CloudProviderType.OPENROUTER
+        )
+    ) {
+        return true
+    }
+    val allModels = (listOf(provider.selectedModel) +
+        provider.availableModelsCsv.split(','))
+        .map { it.trim().lowercase() }
+        .filter { it.isNotEmpty() }
+    return allModels.any { m ->
+        "vision" in m || "vl" in m || "llava" in m || "4o" in m || "gemini" in m || "claude" in m
     }
 }
 
@@ -2307,8 +2311,8 @@ private fun AgentVoiceOrbPanel(
                         )
                         val badgeText = when {
                             isCheckingCloud -> "..."
-                            isCloudOnline -> cloudStatusLabel.ifBlank { strings.onlineStatus }
-                            else -> strings.offlineStatus
+                            isCloudOnline -> "Online"
+                            else -> "Offline"
                         }
                         Surface(
                             shape = RoundedCornerShape(8.dp),

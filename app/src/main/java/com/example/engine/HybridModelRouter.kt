@@ -104,7 +104,9 @@ object HybridModelRouter {
         cloudProviders: List<CloudProviderEntity>,
         loadedChatModelId: String? = null,
         cloudReachable: Boolean? = null,
-        pausedProviderIds: Set<String> = emptySet()
+        pausedProviderIds: Set<String> = emptySet(),
+        deviceProfile: DeviceHardwareProfile? = null,
+        activeVoiceModel: LocalModelEntity? = null
     ): HybridRouteDecision {
         val intent = classifyIntent(prompt, hasImage, hasDocument, wantsImageGen)
         val readyLocalModels = downloadedLocalModels.filter {
@@ -120,7 +122,9 @@ object HybridModelRouter {
             intent = intent,
             readyModels = readyLocalModels,
             loadedChatModelId = loadedChatModelId,
-            isPluginRequest = false
+            isPluginRequest = false,
+            deviceProfile = deviceProfile,
+            activeVoiceModel = activeVoiceModel
         )
         val enabledCloudProviders = cloudProviders.filter {
             it.isEnabled && it.hasConfiguredParameters()
@@ -192,13 +196,16 @@ object HybridModelRouter {
         intent: PromptIntent,
         readyModels: List<LocalModelEntity>,
         loadedChatModelId: String? = null,
-        isPluginRequest: Boolean = false
+        isPluginRequest: Boolean = false,
+        deviceProfile: DeviceHardwareProfile? = null,
+        activeVoiceModel: LocalModelEntity? = null
     ): LocalModelEntity? {
         val generativeModels = readyModels.filter {
             it.capability != ModelCapability.AUDIO.name &&
                 it.capability != ModelCapability.VOICE.name &&
                 it.capability != ModelCapability.IMAGE.name &&
-                it.capability != ModelCapability.VISION.name
+                it.capability != ModelCapability.VISION.name &&
+                DeviceAdvisor.canChatModelFitWithVoice(it, deviceProfile, activeVoiceModel)
         }
         val compatibleModels = when (intent) {
             PromptIntent.IMAGE_GENERATION,
@@ -518,15 +525,20 @@ object HybridModelRouter {
         readyModels: List<LocalModelEntity>,
         freeRamProfile: DeviceHardwareProfile?,
         intent: PromptIntent,
-        tightMargin: Boolean
+        tightMargin: Boolean,
+        activeVoiceModel: LocalModelEntity? = null
     ): LocalModelEntity? {
         val candidates = readyModels.filter { candidate ->
             if (candidate.id == currentModel.id) return@filter false
             if (!candidate.isDownloaded) return@filter false
             if (candidate.capability == ModelCapability.AUDIO.name ||
                 candidate.capability == ModelCapability.VOICE.name ||
-                candidate.capability == ModelCapability.IMAGE.name
+                candidate.capability == ModelCapability.IMAGE.name ||
+                candidate.capability == ModelCapability.VISION.name
             ) {
+                return@filter false
+            }
+            if (!DeviceAdvisor.canChatModelFitWithVoice(candidate, freeRamProfile, activeVoiceModel)) {
                 return@filter false
             }
             val matchesCap = when (intent) {

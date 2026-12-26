@@ -1343,6 +1343,17 @@ class AgentManager(
                         } else {
                             HybridModelRouter.isNetworkConnected(context)
                         }
+                        val activeLocalVoiceModel = if (
+                            settings.speechRecognitionMode == SpeechRecognitionMode.INTEGRATED_SHERPA_ONNX ||
+                            sherpaOnnxSpeechEngine.isLoaded.value
+                        ) {
+                            resolveReadySherpaModel(settings)
+                        } else {
+                            null
+                        }
+                        val liveDeviceProfile = runCatching {
+                            com.example.engine.DeviceAdvisor.inspect(context)
+                        }.getOrNull()
                         val decision = HybridModelRouter.route(
                             context = context,
                             prompt = prompt,
@@ -1353,7 +1364,9 @@ class AgentManager(
                             cloudProviders = providers,
                             loadedChatModelId = loadedChatModelId,
                             cloudReachable = cloudReachable,
-                            pausedProviderIds = cloudProviderHealthTracker.getPausedProviderIds()
+                            pausedProviderIds = cloudProviderHealthTracker.getPausedProviderIds(),
+                            deviceProfile = liveDeviceProfile,
+                            activeVoiceModel = activeLocalVoiceModel
                         )
 
                         var executedOnLocalModel = false

@@ -407,11 +407,13 @@ fun ModelsScreen(
             }
 
             val filterCap = uiState.selectedCapabilityFilter
+            val activeVoiceModel = uiState.activeOfflineVoiceModel
             val filteredModels = remember(
                 uiState.allModels,
                 filterCap,
                 uiState.selectedTab,
-                uiState.deviceProfile
+                uiState.deviceProfile,
+                activeVoiceModel
             ) {
                 val base = if (uiState.selectedTab == ModelsTab.MY_MODELS) {
                     uiState.allModels.filter { it.isDownloaded }
@@ -426,7 +428,7 @@ fun ModelsScreen(
                 if (uiState.selectedTab == ModelsTab.CATALOG) {
                     capFiltered.sortedWith(
                         compareBy<LocalModelEntity>(
-                            { DeviceAdvisor.assessCompatibility(it, uiState.deviceProfile).ordinal },
+                            { DeviceAdvisor.assessCompatibility(it, uiState.deviceProfile, activeVoiceModel).ordinal },
                             { it.recommendedMinRamGb },
                             { it.parameterBillions }
                         )
@@ -435,16 +437,53 @@ fun ModelsScreen(
                     capFiltered
                 }
             }
-            val recommendedForPhone = remember(filteredModels, uiState.deviceProfile, uiState.selectedTab) {
+            val recommendedForPhone = remember(
+                filteredModels,
+                uiState.deviceProfile,
+                uiState.selectedTab,
+                activeVoiceModel
+            ) {
                 if (uiState.selectedTab != ModelsTab.CATALOG) emptyList()
                 else {
                     val compatible = filteredModels.filter {
-                        DeviceAdvisor.assessCompatibility(it, uiState.deviceProfile) != ModelCompatibilityTier.INCOMPATIBLE
+                        DeviceAdvisor.assessCompatibility(it, uiState.deviceProfile, activeVoiceModel) != ModelCompatibilityTier.INCOMPATIBLE
                     }
                     val bestTier = compatible.filter {
-                        DeviceAdvisor.assessCompatibility(it, uiState.deviceProfile) == ModelCompatibilityTier.RECOMMENDED
+                        DeviceAdvisor.assessCompatibility(it, uiState.deviceProfile, activeVoiceModel) == ModelCompatibilityTier.RECOMMENDED
                     }
                     if (bestTier.isNotEmpty()) bestTier else compatible.filter { it.isRecommended }.ifEmpty { compatible.take(4) }
+                }
+            }
+
+            uiState.voiceRamBudget?.let { budget ->
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.72f),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(vertical = 4.dp)
+                        .testTag("voice_ram_budget_banner")
+                ) {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        Text(
+                            text = "Presupuesto RAM con voz local (${budget.activeVoiceModelName})",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer
+                        )
+                        Text(
+                            text = String.format(
+                                "Voz: ~%.1f GB  •  Margen Android: %.1f GB  •  Disponible para Chat: %.1f GB",
+                                budget.voiceRamGb,
+                                budget.androidMarginGb,
+                                budget.maxChatRamGb
+                            ),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer.copy(alpha = 0.85f)
+                        )
+                    }
                 }
             }
 
@@ -483,7 +522,7 @@ fun ModelsScreen(
                                     isLoaded = isLoaded,
                                     isExporting = uiState.exportingModelId == model.id,
                                     downloadProgress = uiState.downloads[model.id],
-                                    compatibilityTier = DeviceAdvisor.assessCompatibility(model, uiState.deviceProfile),
+                                    compatibilityTier = DeviceAdvisor.assessCompatibility(model, uiState.deviceProfile, activeVoiceModel),
                                     isDownloadBlocked = false,
                                     onDownload = {},
                                     onCancelDownload = {},
@@ -538,6 +577,7 @@ fun ModelsScreen(
                                             RecommendedCarouselCard(
                                                 model = model,
                                                 deviceProfile = uiState.deviceProfile,
+                                                activeVoiceModel = activeVoiceModel,
                                                 isLoaded = isLoaded,
                                                 downloadProgress = uiState.downloads[model.id],
                                                 downloadLabel = strings.downloadBtn,
@@ -573,7 +613,7 @@ fun ModelsScreen(
                                     model.id == uiState.engineState.loadedVisionModel?.id ||
                                     model.id == uiState.engineState.loadedImageModel?.id
                             }
-                            val compatibilityTier = DeviceAdvisor.assessCompatibility(model, uiState.deviceProfile)
+                            val compatibilityTier = DeviceAdvisor.assessCompatibility(model, uiState.deviceProfile, activeVoiceModel)
                             val isDownloadBlocked = !model.isDownloaded &&
                                 compatibilityTier == ModelCompatibilityTier.INCOMPATIBLE &&
                                 !uiState.allowIncompatibleModels
@@ -1691,13 +1731,14 @@ private fun AddCustomProviderDialog(
 private fun RecommendedCarouselCard(
     model: LocalModelEntity,
     deviceProfile: DeviceHardwareProfile?,
+    activeVoiceModel: LocalModelEntity?,
     isLoaded: Boolean,
     downloadProgress: DownloadProgressState?,
     downloadLabel: String,
     onDownload: () -> Unit,
     onCancelDownload: () -> Unit
 ) {
-    val tier = DeviceAdvisor.assessCompatibility(model, deviceProfile)
+    val tier = DeviceAdvisor.assessCompatibility(model, deviceProfile, activeVoiceModel)
     val tierColors = compatibilityColors(tier)
     val strings = LocalAppStrings.current
     val tierLabel = when (tier) {

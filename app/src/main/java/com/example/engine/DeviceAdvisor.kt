@@ -71,15 +71,90 @@ object DeviceAdvisor {
         )
     }
 
+    fun androidSafetyMarginGb(totalRamGb: Float): Float = when {
+        totalRamGb <= 4.5f -> 1.6f
+        totalRamGb <= 6.5f -> 2.0f
+        totalRamGb <= 9.0f -> 2.4f
+        else -> 2.8f
+    }
+
+    /**
+     * Estimates peak resident RAM for an active offline Sherpa-ONNX voice model
+     * (ONNX INT8 weights + encoder/decoder scratch buffers + shared Silero VAD).
+     */
+    fun estimateVoiceModelRamGb(voiceModel: LocalModelEntity?): Float {
+        if (voiceModel == null) return 0f
+        val sizeGb = if (voiceModel.sizeBytes > 0L) {
+            voiceModel.sizeBytes.toFloat() / (1024f * 1024f * 1024f)
+        } else {
+            (voiceModel.parameterBillions * 1.1f).coerceAtLeast(0.12f)
+        }
+        return (sizeGb * 1.25f) + 0.15f
+    }
+
+    /**
+     * Estimates peak resident RAM for a local llama.cpp chat model
+     * (weights + KV cache + compute buffers).
+     */
+    fun estimateChatModelRamGb(model: LocalModelEntity): Float {
+        val sizeGb = if (model.sizeBytes > 0L) {
+            model.sizeBytes.toFloat() / (1024f * 1024f * 1024f)
+        } else {
+            (model.parameterBillions * 0.68f).coerceAtLeast(0.35f)
+        }
+        return (sizeGb * 1.25f) + 0.25f
+    }
+
+    fun computeVoiceRamBudget(
+        profile: DeviceHardwareProfile?,
+        activeVoiceModel: LocalModelEntity?
+    ): VoiceRamBudget? {
+        if (profile == null || activeVoiceModel == null) return null
+        val total = profile.totalRamGb
+        val voiceGb = estimateVoiceModelRamGb(activeVoiceModel)
+        val androidMarginGb = androidSafetyMarginGb(total)
+        val maxChatGb = (total - voiceGb - androidMarginGb).coerceAtLeast(0f)
+        return VoiceRamBudget(
+            totalDeviceRamGb = total,
+            voiceRamGb = voiceGb,
+            androidMarginGb = androidMarginGb,
+            maxChatRamGb = maxChatGb,
+            activeVoiceModelName = activeVoiceModel.name
+        )
+    }
+
+    fun canChatModelFitWithVoice(
+        model: LocalModelEntity,
+        profile: DeviceHardwareProfile?,
+        activeVoiceModel: LocalModelEntity?
+    ): Boolean {
+        if (profile == null || activeVoiceModel == null) return true
+        if (model.capability == com.example.data.local.ModelCapability.VOICE.name ||
+            model.capability == com.example.data.local.ModelCapability.AUDIO.name
+        ) {
+            return true
+        }
+        val chatGb = estimateChatModelRamGb(model)
+        val voiceGb = estimateVoiceModelRamGb(activeVoiceModel)
+        val androidMarginGb = androidSafetyMarginGb(profile.totalRamGb)
+        return (chatGb + voiceGb + androidMarginGb) <= (profile.totalRamGb + 0.05f)
+    }
+
     fun assessCompatibility(
         model: LocalModelEntity,
-        profile: DeviceHardwareProfile?
+        profile: DeviceHardwareProfile?,
+        activeVoiceModel: LocalModelEntity? = null
     ): ModelCompatibilityTier {
         if (profile == null) {
             return if (model.isRecommended) ModelCompatibilityTier.RECOMMENDED else ModelCompatibilityTier.COMFORTABLE
         }
         val ram = profile.totalRamGb
         if (model.recommendedMinRamGb > (ram + 0.55f)) {
+            return ModelCompatibilityTier.INCOMPATIBLE
+        }
+        val isChatModel = model.capability != com.example.data.local.ModelCapability.VOICE.name &&
+            model.capability != com.example.data.local.ModelCapability.AUDIO.name
+        if (isChatModel && activeVoiceModel != null && !canChatModelFitWithVoice(model, profile, activeVoiceModel)) {
             return ModelCompatibilityTier.INCOMPATIBLE
         }
         val runsWithPlentyHeadroom =
@@ -95,10 +170,11 @@ object DeviceAdvisor {
 
     fun isModelCompatible(
         model: LocalModelEntity,
-        profile: DeviceHardwareProfile?
+        profile: DeviceHardwareProfile?,
+        activeVoiceModel: LocalModelEntity? = null
     ): Boolean {
         if (profile == null || model.isDownloaded || model.isCustomImport) return true
-        return assessCompatibility(model, profile) != ModelCompatibilityTier.INCOMPATIBLE
+        return assessCompatibility(model, profile, activeVoiceModel) != ModelCompatibilityTier.INCOMPATIBLE
     }
 
     /**
@@ -110,7 +186,8 @@ object DeviceAdvisor {
         model: LocalModelEntity,
         profile: DeviceHardwareProfile?,
         currentlyLoadedModelSizeBytes: Long = 0L,
-        tightMargin: Boolean = false
+        tightMargin: Boolean = false,
+        reservedVoiceRamGb: Float = 0f
     ): Boolean {
         if (profile == null) return true
         val modelSizeGb = if (model.sizeBytes > 0L) {
@@ -118,16 +195,17 @@ object DeviceAdvisor {
         } else {
             (model.parameterBillions * 0.68f).coerceAtLeast(0.4f)
         }
-        // Small models (<1.0 GB) are generally safe to load on supported devices
-        if (modelSizeGb <= 1.0f) return true
+        val safeReservedVoice = reservedVoiceRamGb.coerceAtLeast(0f)
+        // Small models (<1.0 GB) are generally safe when no extra voice reservation is active
+        if (modelSizeGb <= 1.0f && safeReservedVoice <= 0.01f) return true
         val reclaimableGb = (currentlyLoadedModelSizeBytes.toFloat() / (1024f * 1024f * 1024f)).coerceAtLeast(0f)
         val effectiveFreeGb = profile.availableRamGb + (reclaimableGb * 0.75f)
         val requiredFreeGb = if (tightMargin) {
-            // Level 2 ("aún más contexto"): keep ~450 MB OS cushion so Android LMK doesn't kill the app
-            modelSizeGb * 1.15f + 0.45f
+            // Level 2 ("aún más contexto"): keep ~450 MB OS cushion + reserved voice RAM
+            modelSizeGb * 1.15f + 0.45f + safeReservedVoice
         } else {
-            // Level 1 / standard safe margin
-            modelSizeGb * 1.35f + 0.55f
+            // Level 1 / standard safe margin + reserved voice RAM
+            modelSizeGb * 1.35f + 0.55f + safeReservedVoice
         }
         return effectiveFreeGb >= requiredFreeGb
     }
@@ -256,4 +334,12 @@ data class ImageGenRuntimeParams(
     val steps: Int,
     val cfgScale: Float,
     val threads: Int
+)
+
+data class VoiceRamBudget(
+    val totalDeviceRamGb: Float,
+    val voiceRamGb: Float,
+    val androidMarginGb: Float,
+    val maxChatRamGb: Float,
+    val activeVoiceModelName: String
 )

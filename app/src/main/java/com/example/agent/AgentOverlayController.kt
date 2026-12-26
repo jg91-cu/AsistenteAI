@@ -331,11 +331,7 @@ private fun FloatingAgentOrbOverlayContent(
                             }
                         ) {
                             Text(
-                                text = if (agentState.isCloudConnected) {
-                                    agentState.cloudStatusLabel.ifBlank { "Online" }
-                                } else {
-                                    "Offline"
-                                },
+                                text = if (agentState.isCloudConnected) "Online" else "Offline",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = if (agentState.isCloudConnected) {
                                     MaterialTheme.colorScheme.onPrimaryContainer

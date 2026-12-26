@@ -1052,6 +1052,16 @@ class ChatViewModel(
                 } else {
                     HybridModelRouter.isNetworkConnected(context)
                 }
+                val activeLocalVoiceModel = if (
+                    settings.speechRecognitionMode == SpeechRecognitionMode.INTEGRATED_SHERPA_ONNX ||
+                    container.sherpaOnnxSpeechEngine.isLoaded.value
+                ) {
+                    currentUi.activeOfflineSttModel
+                } else {
+                    null
+                }
+                val liveDeviceProfile = runCatching { DeviceAdvisor.inspect(context) }.getOrNull()
+                    ?: currentUi.deviceProfile
                 val decision = HybridModelRouter.route(
                     context = context,
                     prompt = promptForModel,
@@ -1062,7 +1072,9 @@ class ChatViewModel(
                     cloudProviders = currentUi.enabledCloudProviders,
                     loadedChatModelId = loadedChatModelId,
                     cloudReachable = cloudReachable,
-                    pausedProviderIds = container.cloudProviderHealthTracker.getPausedProviderIds()
+                    pausedProviderIds = container.cloudProviderHealthTracker.getPausedProviderIds(),
+                    deviceProfile = liveDeviceProfile,
+                    activeVoiceModel = activeLocalVoiceModel
                 )
 
                 val webSearchContext = if (
@@ -1260,8 +1272,11 @@ class ChatViewModel(
                                     candidate.filePath.isNotBlank() &&
                                     java.io.File(candidate.filePath).exists() &&
                                     (isDeepEscalation || settings.allowIncompatibleModels ||
-                                        com.example.engine.DeviceAdvisor.assessCompatibility(candidate, devProfileBefore) !=
-                                        com.example.engine.ModelCompatibilityTier.INCOMPATIBLE)
+                                        com.example.engine.DeviceAdvisor.assessCompatibility(
+                                            candidate,
+                                            devProfileBefore,
+                                            activeLocalVoiceModel
+                                        ) != com.example.engine.ModelCompatibilityTier.INCOMPATIBLE)
                             }
                         } else emptyList()
 
@@ -1286,7 +1301,8 @@ class ChatViewModel(
                                     readyModels = readyLocalCandidates,
                                     freeRamProfile = measuredFreeRamProfile,
                                     intent = decision.intent,
-                                    tightMargin = true
+                                    tightMargin = true,
+                                    activeVoiceModel = activeLocalVoiceModel
                                 )
                             }
                             com.example.engine.LocalEscalationLevel.STANDARD -> {
